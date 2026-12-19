@@ -1,0 +1,19 @@
+{
+  "name": "agentic-engineering-os",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local agent workflows for requirements, development, review and QA on Ark",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "lint": "eslint . && ruff check relay.py && pyright relay.py",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.0",
+    "eslint": "^10.0.0",
+    "globals": "^17.0.0",
+    "pyright": "^1.1.407"
+  }
+}
