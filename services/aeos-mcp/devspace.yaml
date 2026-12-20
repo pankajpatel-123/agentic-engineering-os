@@ -1,0 +1,77 @@
+# DevSpace configuration for aeos-mcp service
+version: v2beta1
+
+dependencies:
+  aeos-sdk:
+    path: ../../lib/aeos-sdk
+
+pipelines:
+  deploy: |-
+    run_dependency_pipelines --all --pipeline=deploy
+    ./sync-aeos-sdk.sh
+    build_images --all
+    create_deployments --all
+  dev: |-
+    run_dependency_pipelines --all --pipeline=dev
+    ./sync-aeos-sdk.sh
+    create_deployments --all
+    start_dev --all
+
+images:
+  aeos-mcp:
+    image: aeos-mcp
+    dockerfile: ./Dockerfile
+    context: .
+
+deployments:
+  aeos-mcp:
+    namespace: default
+    helm:
+      chart:
+        path: ./chart
+      values:
+        app:
+          image:
+            repository: ${runtime.images.aeos-mcp.image}
+            tag: ${runtime.images.aeos-mcp.tag}
+          resources:
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+          # Override security context for dev mode to allow DevSpace sync
+          podSecurityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            fsGroup: 0
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+            capabilities:
+              add:
+                - SETUID
+                - SETGID
+                - CHOWN
+                - FOWNER
+                - DAC_OVERRIDE
+        httpRoute:
+          enabled: true
+
+dev:
+  aeos-mcp:
+    imageSelector: aeos-mcp
+    devImage: python:3.12-slim
+    command: ["sh", "-c", "cd /app/aeos-mcp && pip install uv && uv sync && uv run python -m aeos_mcp"]
+    namespace: default
+    logs:
+      lastLines: 50
+    sync:
+      - path: .:/app
+        startContainer: true
+        disableDownload: true
+        uploadExcludeFile: .dockerignore
+    ssh:
+      enabled: true

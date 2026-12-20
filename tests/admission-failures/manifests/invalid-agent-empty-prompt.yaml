@@ -1,0 +1,6 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: invalid-agent-empty-prompt
+spec:
+  prompt: ""  # Empty prompt - should fail admission

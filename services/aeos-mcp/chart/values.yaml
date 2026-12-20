@@ -1,0 +1,96 @@
+allowedHosts: []
+# AEOS MCP chart values
+
+# Global annotations added to all resources
+global:
+  annotations:
+    aeos.pankajpatel-123.github.io/service: aeos-mcp
+
+# Application configuration
+app:
+  name: aeos-mcp
+  image:
+    repository: ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-mcp
+    # tag defaults to .Chart.AppVersion if not specified
+    pullPolicy: IfNotPresent
+  
+  # Resource configuration
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "100m"
+    limits:
+      memory: "512Mi"
+      cpu: "1"
+
+  # L2 FIX: Pod security context for hardening
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  # L2 FIX: Container security context for hardening
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+# Service configuration
+service:
+  name: aeos-mcp
+  type: ClusterIP
+  port: 80
+  targetPort: 2627
+
+# Ingress configuration (legacy routing method)
+# Disabled by default. Use this for traditional Kubernetes Ingress routing.
+# For newer deployments, consider using HTTPRoute (below) with Gateway API instead.
+ingress:
+  enabled: false
+  className: ""  # e.g., "nginx", "traefik", "kong"
+  annotations:
+    # Security headers for clickjacking protection (M1) and general hardening (L3)
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Frame-Options: DENY";
+      more_set_headers "Content-Security-Policy: frame-ancestors 'none'";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-XSS-Protection: 1; mode=block";
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
+      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
+    # kubernetes.io/ingress.class: nginx
+    # kubernetes.io/tls-acme: "true"
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: aeos-mcp.example.local
+      paths:
+        - path: /
+          pathType: ImplementationSpecific
+  tls: []
+  #  - secretName: aeos-mcp-tls
+  #    hosts:
+  #      - aeos-mcp.example.local
+
+# HTTPRoute configuration (Gateway API - modern routing method)
+# Disabled by default. This is the preferred routing method for Kubernetes 1.23+
+# with Gateway API CRDs installed. Example values below show localhost development setup.
+httpRoute:
+  enabled: false
+  annotations: {}
+    # Custom annotations can be added here
+  # Gateway references
+  parentRefs:
+    - name: localhost-gateway
+      namespace: aeos-system
+  # Hostnames this route matches
+  hostnames:
+    - "aeos-mcp.default.127.0.0.1.nip.io"
+
+# Service account configuration
+serviceAccount:
+  name: aeos-mcp-sa
+  create: true

@@ -1,0 +1,56 @@
+# DevSpace configuration for localhost-gateway
+version: v2beta1
+
+vars:
+  AEOS_INSTALL_NGINX:
+    source: env
+    default: "false"
+  GATEWAY_PORT:
+    source: env
+    default: "8080"
+
+pipelines:
+  deploy: |-
+    apply_nginx_gateway_fabric_crds
+    create_deployments --all
+  dev: |-
+    apply_nginx_gateway_fabric_crds
+    create_deployments --all
+
+    echo "Waiting for gateway to be ready to port-forward..."
+    until kubectl port-forward -n aeos-system service/localhost-gateway-nginx ${GATEWAY_PORT}:80; do
+      echo "Port-forwarding failed - gateway not ready yet. Retrying in 10s..."
+      sleep 10
+    done
+
+functions:
+  apply_nginx_gateway_fabric_crds: |-
+    helm dependency build ./chart
+    if [ "${AEOS_INSTALL_NGINX}" != "true" ]; then return 0; fi
+    CRD_TMP=$(mktemp -d)
+    tar -xzf ./chart/charts/nginx-gateway-fabric-*.tgz -C "$CRD_TMP" nginx-gateway-fabric/crds
+    kubectl apply -f "$CRD_TMP/nginx-gateway-fabric/crds/"
+    rm -rf "$CRD_TMP"
+
+deployments:
+  localhost-gateway:
+    namespace: aeos-system
+    helm:
+      chart:
+        path: ./chart
+      upgradeArgs:
+        - --set
+        - nginxGateway.install=${AEOS_INSTALL_NGINX}
+      values:
+        gateway:
+          name: localhost-gateway
+          namespace: aeos-system
+        localhost:
+          port: 8080
+
+dev:
+  localhost-gateway:
+    namespace: aeos-system
+    imageSelector: ghcr.io/nginx/nginx-gateway-fabric/nginx
+    ports:
+    - port: ${GATEWAY_PORT}:80

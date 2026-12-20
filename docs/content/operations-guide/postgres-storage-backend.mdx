@@ -1,0 +1,635 @@
+# PostgreSQL Storage Backend
+
+By default AEOS stores resources as Kubernetes CRDs in etcd. AEOS also supports a PostgreSQL-backed mode where resources live in a Postgres database and are served via a [Kubernetes aggregated API server](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/apiserver-aggregation/). This page covers when to choose it, the database requirements, how to install it, and how to operate it.
+
+For the architectural background, see [Core Architecture](/reference/core-architecture).
+
+## When to use PostgreSQL mode
+
+Prefer PostgreSQL when any of these apply:
+
+- **Resource scale beyond etcd's comfort zone.** Large fleets of Agents, Models, Queries, MCPServers can push etcd object-count limits and slow the API server.
+- **Resource-size pressure.** etcd's 1.5 MiB per-object limit is a hard ceiling; Postgres rows are not.
+- **Persistence and operational tooling.** Standard SQL backups, point-in-time recovery, CDC, and BI tooling become available.
+- **Multi-region or external DB strategy.** Managed Postgres (RDS, Cloud SQL, Aiven) is easier to share across clusters than etcd.
+
+Stay on etcd if:
+
+- You want zero database operational burden.
+- You don't need the scale above and prefer the simpler single-binary controller.
+
+## Architecture in PostgreSQL mode
+
+Two Helm releases work together:
+
+- **`aeos-controller`** — runs the reconciler. CRDs for `aeos.pankajpatel-123.github.io/*` are **not** installed in this mode.
+- **`aeos-apiserver`** — registers as an aggregated API server. The Kubernetes API server proxies all `aeos.pankajpatel-123.github.io` requests to it; it persists resources to Postgres.
+
+When a user runs `kubectl apply -f agent.yaml`, the request flow is:
+
+```
+kubectl → kube-apiserver → APIService (v1alpha1.aeos.pankajpatel-123.github.io)
+       → aeos-apiserver → PostgreSQL (resources table)
+```
+
+The controller observes resources through the same K8s API path; it doesn't talk to Postgres directly.
+
+## PostgreSQL requirements
+
+Each apiserver replica opens its own logical replication slot to drive its watch stream, so the database **must** allow logical replication and have a free slot and WAL sender per replica, plus two spare. One covers a rolling update, where old and new replicas hold slots at the same time. The other covers a pod that died without closing its connection, whose slot stays active until Postgres notices (`wal_sender_timeout`, 60 s by default). If no slot is free, the replica keeps serving but its watches fall back to the ~120 second relist:
+
+```
+wal_level             = logical
+max_replication_slots >= replicas + 2
+max_wal_senders       >= replicas + 2
+```
+
+### Minimum version
+
+The hard minimum is **PostgreSQL 15** — the apiserver checks `server_version_num` at startup and refuses to run against anything older. The floor tracks community support: 13 is already end-of-life, 14 follows in November 2026, and 15 is supported until November 2027. The storage integration suite runs against PostgreSQL 15 in CI to keep the floor honest; bump it together with the startup check when raising the minimum.
+
+Two database roles, applying least privilege (see [Schema migrations](#schema-migrations)):
+
+- A **migration role** used only by the schema-migration step (a pre-install/pre-upgrade hook Job). It owns the schema objects and needs `CREATE TABLE`, `CREATE INDEX`, `CREATE PUBLICATION`, and `ALTER`/`DROP` on the target database.
+- A **runtime role** used by the apiserver pods. It needs only row-level `SELECT, INSERT, UPDATE, DELETE` on the schema objects plus the **`REPLICATION`** attribute (`ALTER ROLE aeos REPLICATION`). Postgres permits replication slots only to roles that hold this attribute, and no predefined role grants it. Managed services often withhold `ALTER ROLE` and expose an equivalent grant instead (for example `rds_replication` on AWS RDS) — check your provider's documentation. The runtime role holds **no DDL or ownership privilege**.
+
+Set the migration role with `postgresql.migration.user` / `postgresql.migration.passwordSecretName` and the runtime role with `postgresql.user` / `postgresql.passwordSecretName`. If the migration values are left empty the migration step reuses the runtime credentials, which then must carry DDL privileges — convenient for a quick start, but not least-privilege.
+
+For managed services:
+
+| Provider | How to enable logical replication |
+|---|---|
+| AWS RDS | Set `rds.logical_replication = 1` in the parameter group, reboot. |
+| Google Cloud SQL | Set `cloudsql.logical_decoding = on` flag, reboot. |
+| Azure Database for PostgreSQL | Set `wal_level = logical` server parameter, restart. |
+| Aiven / Neon | Logical replication is on by default. |
+
+The connection settings the chart accepts are listed in [`aeos/dist/chart-apiserver/values.yaml`](https://github.com/pankajpatel-123/agentic-engineering-os/blob/main/aeos/dist/chart-apiserver/values.yaml).
+
+### Connection pooling and PgBouncer
+
+In addition to its regular query pool, every replica holds one session-scoped connection: a logical replication connection for the WAL stream. Route only the **query** traffic through an external pooler, and keep the replication connection direct:
+
+- **PgBouncer in transaction or statement pooling mode is incompatible with logical replication.** The replication connection must reach Postgres directly (or through a session-pooling/`session` mode pooler — for PgBouncer this requires version 1.21.0 or newer, which added replication-connection passthrough; older versions reject the replication protocol even in session mode). Point `AEOS_POSTGRES_HOST` at a direct endpoint, or run a separate session-mode pooler for the apiserver.
+- Managed poolers (RDS Proxy, Cloud SQL connectors) have the same constraints — replication slots require a session-scoped connection.
+
+The apiserver already pools its own query connections. The pool holds up to 40 connections per replica by default; set `postgresql.maxOpenConns` in the chart (`AEOS_POSTGRES_MAX_OPEN_CONNS` in the container) to change it. The replication connection is held outside that pool, so budget `maxOpenConns + 1` per replica against `max_connections`, which gives a ceiling of `(maxOpenConns + 1) × replicas`.
+
+Pick a size between about 20 and 40. Below 20, creates slow down and update tail latency grows (at 5, creates dropped to half and update p99 reached 2.2 s). Above 40, writes do not get faster: a larger pool only adds waiting connections. Lower the pool only to fit `max_connections`. The chart accepts integers from 1 to 262143 and rejects anything else at render time.
+
+An external transaction-pooling layer in front of the query path is optional and must not carry the replication connection.
+
+## Schema migrations
+
+The schema is managed by **versioned migrations** ([golang-migrate](https://github.com/golang-migrate/migrate)), not by DDL run at apiserver startup. A dedicated migration step applies them and records the applied version in a `schema_migrations` table; the runtime never executes DDL.
+
+- **When they run.** The chart ships a `pre-install`/`pre-upgrade` hook Job (`aeos-apiserver-postgres-migrate`) that runs the `aeos-controller-migrate` image with the privileged migration role before any apiserver pod starts. A failed migration fails the Helm release, so pods never start against an unmigrated schema.
+- **Why a hook Job, not an init container.** An init container would re-run on every apiserver pod start — restart, scale-up, node drain — and so would need the privileged migration role to stay valid at all times, even when there is nothing to migrate. The hook Job needs that role only during an `install`/`upgrade`, so a DBA can keep it disabled the rest of the time. The trade-off is that Helm hooks do not run under `helm template | kubectl apply`; if you deploy that way, apply the migrations yourself (see [Running migrations manually](#running-migrations-manually)) before rolling the apiserver.
+- **Adoption of existing databases.** The baseline migration is idempotent (`CREATE … IF NOT EXISTS`), so a database provisioned by an older build (schema present, no `schema_migrations` table) is adopted in place with no data loss and recorded at the baseline version; later migrations apply on top.
+- **Version-skew / rolling upgrades.** On startup each apiserver pod asserts the recorded schema version is at or ahead of the version its build requires, and fails fast otherwise (an unmigrated, dirty, or behind database is rejected rather than silently created). The required version is derived from the migration files the build ships, so it cannot drift from the SQL that the migration step applies. Migrations are additive (expand/contract), so a database ahead of a pod's build is tolerated: during a rollout a previous-release pod keeps serving against a database the migration step has already advanced.
+- **Rollback.** Prefer forward-fix. If you must revert, run the migration step's `down`/`goto` command (see below), then redeploy the prior apiserver image. Destructive down steps are only defined where safe.
+
+### Running migrations manually
+
+Under Helm the hook Job runs migrations automatically on every `install`/`upgrade`, so you normally do not run anything by hand. Run them manually when you apply migrations as a separate step (for example against a managed Postgres where DDL is gated), to re-run after a transient failure, or to roll back.
+
+The `aeos-controller-migrate` image is the migration tool: it is the standard `migrate/migrate` CLI with the AEOS migrations baked in at `/migrations`. Pass a `-database` URL for the **privileged migration role**, not the runtime role. Use the same `<tag>` as the apiserver, and set `sslmode` (plus any `sslrootcert`/`sslcert`/`sslkey` paths) in the URL to match your deployment:
+
+```bash
+# Apply all pending migrations.
+kubectl -n aeos-system run aeos-migrate --rm -i --restart=Never \
+  --image=ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-controller-migrate:<tag> \
+  -- -path /migrations \
+  -database "postgres://<migration-role>:<password>@<host>:5432/aeos?sslmode=require" up
+
+# Roll back to a specific version (e.g. 1) by replacing the final argument:
+#   ... up      ->  goto 1
+```
+
+The chart's hook Job (`aeos-apiserver-postgres-migrate`) uses this same image with the migration-role credentials already wired. You can clone it with `kubectl create job --from=job/aeos-apiserver-postgres-migrate` only while the Job object is still present. It is removed once it succeeds (`hook-delete-policy: hook-succeeded`), and a failed Job is kept only for `ttlSecondsAfterFinished: 600` — ten minutes — so clone it promptly, or just run the standalone `kubectl run` command above, which does not depend on the Job still existing.
+
+The migration records its applied version in `schema_migrations`; check the current version with:
+
+```sql
+SELECT version, dirty FROM schema_migrations;
+```
+
+The migration step creates:
+
+- A single table, `resources`, with one row per AEOS resource (Agent, Model, Query, Team, …). Columns include `kind`, `namespace`, `name`, `uid`, `resource_version`, `api_version` (the per-row storage-version marker), JSONB columns for `spec`, `status`, `labels`, `annotations`, `finalizers`, `owner_references`, plus timestamps and a soft-delete flag (`deleted_at`).
+- Indexes on `(kind, namespace)`, `(kind, namespace, name)`, a GIN index on `labels`, and a unique partial index on active (non-deleted) rows.
+- Indexes on `(kind, resource_version)` and `(resource_version)`, which serve the watch path: watches read changes as a resource-version range within a kind, and the bookmark refresh reads the highest resource version in the table.
+- A publication named `aeos_cdc`. Each replica's replication slot reads from it, and the slots power `kubectl get -w` and controller informers.
+
+Each replica creates a **temporary** slot named `aeos_cdc_<pod>_<random>`. Postgres drops it when the connection closes, so a stopped replica never leaves a slot behind. A replica that reconnects relists every kind, so no change is missed across the gap. Creating the slot waits for every open transaction that holds a transaction ID on the whole instance, including transactions in other databases. A long write transaction, or an idle-in-transaction session from another application, delays the slot, and until it exists that replica's watches fall back to the relist. The replica logs `Replication slot creation is slow` when the wait passes 5 seconds. A timeout and retry does not help, because the retry queues behind the same transaction. Earlier versions used a persistent slot named `aeos_cdc`; the apiserver drops it on startup once no replica holds it. See [Uninstall and cleanup](#uninstall-and-cleanup) below.
+
+### WAL retention
+
+The `aeos_cdc` publication covers only the `resources` table, but WAL is cluster-wide: while a slot holds a position, Postgres keeps every segment from that point, including changes for unrelated tables and databases on the same instance. The consumer therefore acknowledges the server's reported WAL position on each keepalive, not just its own last write, so an idle AEOS install does not pin WAL on a busy instance.
+
+Check that the slots are keeping up:
+
+```sql
+SELECT slot_name, active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained
+FROM pg_replication_slots WHERE slot_name LIKE 'aeos\_cdc%';
+```
+
+`retained` should stay small, and there should be one active slot per replica. A leftover `aeos_cdc` row that is not active is the legacy slot and pins WAL until it is dropped; the apiserver does this itself, checking every minute, once no older replica holds it. During a rolling update the previous leader keeps it active until its pod is gone. Or run `SELECT pg_drop_replication_slot('aeos_cdc');`. Setting `max_slot_wal_keep_size` caps the damage: Postgres invalidates the slot instead of filling the disk, and the replica opens a new slot on its next reconnect.
+
+Upgrading an existing deployment applies any missing migrations through the pre-upgrade migration Job before the new apiserver pods roll. A migration that adds an index holds a write lock on `resources` until it completes — under half a second for a table of 100k rows, proportionally longer for a larger one.
+
+## Installing PostgreSQL mode
+
+### 1. Prepare PostgreSQL
+
+Provision a database with logical replication enabled, create the AEOS database and user, and obtain the password.
+
+### 2. Create the Kubernetes password secret
+
+The chart references the password by secret name; you create it once:
+
+```bash
+kubectl create namespace aeos-system
+kubectl create secret generic aeos-db-password \
+  -n aeos-system \
+  --from-literal=password='<your-password>'
+```
+
+### 3. Configure `.aeosrc.yaml`
+
+The CLI reads the backend choice and connection details from `.aeosrc.yaml`. You can place this file in either:
+
+- `~/.aeosrc.yaml` (user-level, applies to all projects)
+- `./.aeosrc.yaml` (project-level, takes precedence)
+
+```yaml
+# .aeosrc.yaml
+storage:
+  backend: postgresql
+  postgresql:
+    host: aeos-storage.example.com
+    port: 5432
+    database: aeos
+    user: aeos
+    passwordSecretName: aeos-db-password
+    passwordSecretKey: password
+    sslMode: require
+```
+
+`sslMode` accepts the standard libpq values: `disable`, `require`, `verify-ca`, `verify-full`. The default is `require`, so the controller→database connection is encrypted out of the box; set `disable` explicitly for a non-TLS database (e.g. local dev).
+
+`require` encrypts the connection but does not verify the server's identity, so it only protects against a passive eavesdropper on the wire. An active attacker who can present any TLS certificate — a rogue pod, DNS misroute, or MITM — can still impersonate the database. For production, use `verify-full`, which validates the server certificate and hostname; `verify-ca` validates the certificate but not the hostname. Against a publicly-trusted managed database (RDS, Cloud SQL) they work with no extra configuration because the controller image trusts the system CA bundle. For a private CA, self-signed certificate, or mutual TLS, mount the PEM files via a Secret on the apiserver chart:
+
+```bash
+kubectl create secret generic aeos-pg-tls \
+  --namespace aeos-system \
+  --from-file=ca.crt=ca.crt \
+  --from-file=tls.crt=client.crt \
+  --from-file=tls.key=client.key
+
+helm upgrade --install aeos-apiserver \
+  oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-apiserver \
+  --namespace aeos-system \
+  --set postgresql.host=aeos-storage.example.com \
+  --set postgresql.user=aeos \
+  --set postgresql.passwordSecretName=aeos-db-password \
+  --set postgresql.sslMode=verify-full \
+  --set postgresql.sslSecretName=aeos-pg-tls \
+  --set postgresql.sslRootCertKey=ca.crt \
+  --set postgresql.sslClientCertKey=tls.crt \
+  --set postgresql.sslClientKeyKey=tls.key
+```
+
+The Secret is mounted read-only at `/etc/aeos/postgres-tls` and the named keys are passed to libpq as `sslrootcert`/`sslcert`/`sslkey`. Only set the client cert/key keys if the database requires client-certificate authentication; `sslRootCertKey` alone is enough for `verify-ca`/`verify-full` against a private CA.
+
+The `--backend` CLI flag and `AEOS_STORAGE_BACKEND` env var override the config value, useful for testing the same code against a different backend without editing the file.
+
+### 4. Install via the CLI
+
+```bash
+aeos install
+```
+
+The CLI installs `aeos-controller` with `storage.backend=postgresql` (which disables CRD installation) and `aeos-apiserver` with the connection values from the config. cert-manager and Gateway API CRDs are installed as dependencies just as in etcd mode.
+
+### Install via raw Helm
+
+If you prefer to skip the CLI, install the two charts directly with `--set` flags from the values you would have put in `.aeosrc.yaml`:
+
+```bash
+helm upgrade --install aeos-controller \
+  oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-controller \
+  --namespace aeos-system --create-namespace \
+  --set rbac.enable=true \
+  --set storage.backend=postgresql
+
+helm upgrade --install aeos-apiserver \
+  oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-apiserver \
+  --namespace aeos-system \
+  --set postgresql.host=aeos-storage.example.com \
+  --set postgresql.user=aeos \
+  --set postgresql.passwordSecretName=aeos-db-password \
+  --set postgresql.sslMode=require
+```
+
+The apiserver chart's `postgresql.host`, `postgresql.user`, and `postgresql.passwordSecretName` are **required** values — `helm install` will fail at template time if they are missing.
+
+### Connecting to the database
+
+Several checks on this page are SQL. Connect with the values you configured above, reading the password from the secret you created in step 2:
+
+```bash
+export PGHOST=aeos-storage.example.com   # postgresql.host
+export PGPORT=5432                      # postgresql.port
+export PGUSER=aeos                       # postgresql.user
+export PGDATABASE=aeos                   # postgresql.database, default "aeos"
+export PGSSLMODE=require                # postgresql.sslMode
+export PGPASSWORD=$(kubectl get secret aeos-db-password -n aeos-system \
+  -o jsonpath='{.data.password}' | base64 -d)
+
+psql -c 'SELECT count(*) FROM resources;'
+```
+
+If Postgres runs inside the cluster and is not reachable from your workstation, forward the port first and set `PGHOST=127.0.0.1`:
+
+```bash
+kubectl port-forward -n aeos-system svc/<postgres-service> 5432:5432
+```
+
+## Verifying the install
+
+```bash
+# No AEOS CRDs in postgresql mode.
+kubectl get crd | grep aeos.pankajpatel-123.github.io
+# (no output)
+
+# Both APIServices should report Available=True.
+kubectl get apiservice v1alpha1.aeos.pankajpatel-123.github.io v1prealpha1.aeos.pankajpatel-123.github.io
+
+# kubectl operates on AEOS resources transparently.
+kubectl get agents,models,queries -A
+```
+
+Create a smoke-test Agent to confirm the round trip lands in Postgres:
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: smoke
+  namespace: default
+spec:
+  description: smoke test
+  prompt: "You are a helpful assistant."
+EOF
+```
+
+Then connect to Postgres ([Connecting to the database](#connecting-to-the-database)) and confirm the row exists:
+
+```sql
+SELECT kind, namespace, name, uid FROM resources WHERE kind = 'Agent';
+```
+
+## Migrating between storage backends
+
+Switching backends does not move data. etcd and PostgreSQL hold separate copies of the `aeos.pankajpatel-123.github.io` resources, and neither backend can see the other's. Export first, switch, then import.
+
+Both directions use the same four steps: export, switch, import, verify. Two of them depend on the direction — the switch in step 2, and the backend check in step 4.
+
+### Before you start
+
+- **AEOS CLI `v0.1.68` or newer** (first tagged `v0.1.68-rc`). Install it with `npm install -g @pankajpatel-123/aeos` (see [AEOS CLI](/user-guide/aeos-cli)) and check with `aeos --version`. Older versions export server-managed fields that the destination rejects or stores as stale, and they include MCPServer-generated Tools and A2AServer-generated Agents that should not be imported. `aeos import --upsert`, which makes the procedure re-runnable, arrived in `v0.1.67`.
+- **`kubectl` pointed at the right cluster.** Step 1 reads every namespace and step 2 can delete every AEOS CRD, so confirm the context before you begin.
+- **`psql` access to the database** for the check in step 4. See [Connecting to the database](#connecting-to-the-database).
+- **`jq`, `yq`, and `bc`**, used by the export and count commands below.
+- **Time to finish steps 1 to 3 in one go.** Resources created between the export and the switch are not migrated.
+
+### What moves
+
+Only `aeos.pankajpatel-123.github.io` resources are backend-specific. Secrets, ConfigMaps, Deployments, and other core Kubernetes objects stay in etcd in both modes. Leave them alone.
+
+| Resources | How |
+|---|---|
+| Tools, Models, Agents, Teams, MCPServers, A2AServers | `aeos export` |
+| ExecutionEngines, Memories | `aeos export` does not handle these kinds. Dump and clean them with `kubectl` and `yq` |
+| Queries, A2ATasks | Not migrated. See below. |
+| AeosConfigs | Cannot move. The aggregated apiserver does not serve this kind (`aeos/internal/apiserver/resources.go`), so it exists only in etcd mode. Re-create it by hand if you switch back. |
+
+Tools generated by an MCPServer and Agents generated by an A2AServer are left out of the export. The destination controller recreates them once you import the parent resource.
+
+**Queries and A2ATasks do not transfer, and the loss is permanent.** Their status and resource versions belong to the backend that produced them, so the new backend starts with no query history. The old copies are not deleted — they remain in etcd behind the retained CRDs, or in the PostgreSQL `resources` table — but nothing reads them while the other backend is serving. If you need the history, snapshot it before you switch: `kubectl get queries,a2atasks -A -o yaml > query-history.yaml`, or `pg_dump` the `resources` table.
+
+### 1. Export before switching
+
+Run this while the source backend is still serving. `aeos export` reads one namespace at a time (the current context namespace unless you pass `-n`) and overwrites its output file, so give each namespace its own file in a directory named for the backend you are leaving. The reverse migration writes its own set and must not clobber this one.
+
+Use an empty directory. `mkdir` without `-p` fails if one is already there, which is what you want: a leftover directory from an earlier attempt still holds files for namespaces that no longer exist, and step 3 imports everything it finds.
+
+```bash
+# Confirm you are on the intended cluster. Step 2 can delete every AEOS CRD.
+kubectl config current-context
+
+outdir=aeos-export-etcd    # aeos-export-postgres when migrating the other way
+mkdir "$outdir"
+
+for ns in $(kubectl get agents,models,teams,tools,mcpservers,a2aservers -A \
+  -o jsonpath='{.items[*].metadata.namespace}' | tr ' ' '\n' | sort -u); do
+  aeos export -n "$ns" -t tools,models,agents,teams,mcpservers,a2aservers \
+    -o "$outdir/$ns.yaml"
+done
+```
+
+`-t` omits `secrets`. Secrets are core Kubernetes objects served from etcd in both modes, so they never move. Because `aeos import` uses `kubectl create`, importing them back onto the cluster they already live on fails the import with `AlreadyExists`.
+
+`aeos export` cannot handle ExecutionEngines and Memories, so remove the server-managed fields yourself. A plain `kubectl get -o yaml` includes `uid`, `resourceVersion`, and `status`, which the destination backend either rejects or stores as stale:
+
+```bash
+kubectl get executionengines,memories -A -o yaml \
+  | yq 'del(
+      .items[].metadata.uid,
+      .items[].metadata.resourceVersion,
+      .items[].metadata.generation,
+      .items[].metadata.creationTimestamp,
+      .items[].metadata.managedFields,
+      .items[].metadata.ownerReferences,
+      .items[].metadata.finalizers,
+      .items[].metadata.annotations."kubectl.kubernetes.io/last-applied-configuration",
+      .items[].status
+    )' > "$outdir/extras.yaml"
+```
+
+This `del` list mirrors the fields `aeos export` removes (`SERVER_MANAGED_METADATA_FIELDS` in `tools/aeos-cli/src/commands/export/index.ts`). If an import later rejects a field, compare the two lists.
+
+Check the export before running step 2, which can be irreversible. `aeos export` reports failures on stderr but still exits `0`, and it writes no file for a namespace that holds nothing — so a failed run looks like a clean one. Compare three counts:
+
+```bash
+outdir=aeos-export-etcd    # same directory as above, if you started a new shell
+
+# 1. Everything on the cluster, generated resources included. Step 4 reuses this.
+kubectl get agents,models,teams,tools,mcpservers,a2aservers -A --no-headers | wc -l
+
+# 2. What the export should contain. aeos export drops only Tools generated by an
+# MCPServer and Agents generated by an A2AServer, matched on the generated label
+# or the ownerReference. Every other kind is exported in full.
+{
+  kubectl get models,teams,mcpservers,a2aservers -A --no-headers | wc -l
+  kubectl get tools -A -o json | jq '[.items[] | select(
+      .metadata.labels["mcp/server"] == null and
+      ([.metadata.ownerReferences[]? | select(.kind == "MCPServer")] | length == 0)
+    )] | length'
+  kubectl get agents -A -o json | jq '[.items[] | select(
+      .metadata.labels["a2a/server"] == null and
+      ([.metadata.ownerReferences[]? | select(.kind == "A2AServer")] | length == 0)
+    )] | length'
+} | paste -sd+ - | bc
+
+# 3. What the files contain: one 'kind:' line per resource, plus one for the
+# List wrapper in extras.yaml. Items inside that wrapper are indented, so
+# '^kind:' does not count them twice.
+cat "$outdir"/*.yaml | grep -c '^kind:'
+```
+
+Count 3 should equal count 2 plus one. Do not compare it against count 1: generated Tools and Agents are excluded on purpose, so on a cluster running an MCPServer the export is smaller than the cluster inventory. Note count 1 down for step 4, which runs after the controller has recreated them.
+
+If count 3 does not match, stop and fix the export before switching.
+
+**Count 3 is too low.** The export missed resources. Common causes, most likely first:
+
+- **A namespace produced no file.** `aeos export` writes nothing and warns `no resources found to export` when a namespace comes back empty. Compare `ls "$outdir"` with the namespaces the loop covered.
+- **No files at all.** Count 3 reports `0`, and some shells also print `no matches found` for the unmatched glob. The `0` is the real answer: check that the namespace loop ran.
+- **The export failed part-way.** It prints `export failed:` on stderr and still exits `0`, so re-run the loop and read every line. The file is written only after all kinds are fetched, so a failure loses the whole namespace, not one kind.
+- **Missing permissions.** `aeos export` calls `kubectl get`. A kind your credentials cannot list fails that namespace instead of producing a partial file.
+
+Fix the cause, then re-run the export for the affected namespaces. Each run overwrites its own file, so repeating is safe.
+
+**Count 3 is too high.** The export kept resources that count 2 excluded. This usually means an old CLI: the generated-resource exclusion arrived in [#3105](https://github.com/pankajpatel-123/agentic-engineering-os/pull/3105), first tagged `v0.1.68-rc`. Earlier versions write MCPServer-generated Tools and A2AServer-generated Agents into the files. Upgrade the CLI, then re-run step 1 into a new directory. Importing generated resources creates duplicates: they arrive without the ownerReference that links them to their parent, so the destination controller adds its own copies alongside them and nothing cleans up either set.
+
+For every run, `aeos export` prints `found N <kind>`, `excluded N controller-managed resources`, and `exported N resources to <file>`. Read those lines — they record what the command actually did.
+
+Keep the export directory until the migration is verified; it is your rollback. The files hold desired state only, so they apply cleanly to either backend.
+
+### 2. Switch the backend
+
+**etcd → PostgreSQL.** Follow [Installing PostgreSQL mode](#installing-postgresql-mode). What happens to the etcd copies depends on how you switch:
+
+- **`aeos install` and raw Helm keep them.** The controller chart templates the CRDs out when `storage.backend=postgresql`, but they carry `helm.sh/resource-policy: keep` (`crd.keep`, default `true`), so Helm skips the deletion. The etcd copies stay intact but unreachable: the `v1alpha1.aeos.pankajpatel-123.github.io` APIService now claims that group-version path, and the [aggregation layer](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/apiserver-aggregation/) proxies every request to `aeos-apiserver`.
+- **DevSpace deletes them.** Both the `dev` and `deploy` pipelines run `kubectl delete` on every `aeos.pankajpatel-123.github.io` CRD and clear their finalizers before installing the apiserver (`aeos/devspace.yaml`). That destroys the etcd copies with no recovery path. Never point either at a cluster whose resources you have not exported.
+
+Deleting a CRD deletes every custom resource of that kind. If you set `crd.keep=false`, the `aeos install` path becomes destructive in the same way.
+
+**PostgreSQL → etcd.** The switch is the command sequence in [Rolling back](#rolling-back): deregister the APIServices, then reinstall the controller with `storage.backend=etcd`. Do it before you import. While the APIServices are registered, the aggregation layer proxies every write to `aeos-apiserver`, so the import would land back in Postgres and step 4 would verify the wrong backend.
+
+### 3. Import
+
+Import every file in the directory from step 1: one per namespace, plus `extras.yaml`.
+
+```bash
+outdir=aeos-export-etcd    # the directory step 1 wrote
+for f in "$outdir"/*.yaml; do
+  aeos import "$f" || { echo "import failed: $f"; break; }
+done
+```
+
+`aeos import` exits non-zero on the first resource it cannot import, but a plain loop moves straight on to the next file. Stop on failure, as above. Otherwise a namespace that failed to import is easy to miss, and step 4 is the only thing left to catch it.
+
+`aeos import` uses `kubectl create`, so it fails if a resource already exists. To resume a partial import or re-run the migration, add `--upsert`, which switches to `kubectl apply`:
+
+```bash
+for f in "$outdir"/*.yaml; do
+  aeos import "$f" --upsert || { echo "import failed: $f"; break; }
+done
+```
+
+`--upsert` overwrites the spec of resources already in the destination. Imports can still fail on immutable-field changes and admission-webhook rejections; the command reports how many resources it created, configured, and left unchanged before the error.
+
+One class of rejection resolves itself on a second pass. AEOS validates that referenced resources exist, so a Team whose member is another Team is rejected if that member has not been created yet — `aeos export` orders Agents before Teams, but not Teams among themselves. Re-run the loop with `--upsert`: the first pass creates the members, the second pass accepts the Teams that referenced them.
+
+`kubectl apply` does not prune, so `--upsert` only creates or updates. A resource deleted after the export was taken, or deleted in the destination while the other backend was serving, comes back. Delete those explicitly once the import is done.
+
+### 4. Verify
+
+These counts apply in both directions — they go through the Kubernetes API, whichever backend is serving it.
+
+```bash
+# Compare against count 1 from step 1: the full inventory, generated resources
+# included. Give the controller time to reconcile before trusting a shortfall.
+kubectl get agents,models,teams,tools,mcpservers,a2aservers -A --no-headers | wc -l
+
+# MCPServer-generated Tools and A2AServer-generated Agents reappear
+# once the controller reconciles their parents.
+kubectl get tools,agents -A
+```
+
+Going etcd → PostgreSQL, this should equal count 1. Going PostgreSQL → etcd it can be **higher**, and that is expected: if the CRDs were kept, etcd still holds everything from before the original switch, and you have just imported the PostgreSQL-era resources on top. Only a number *below* count 1 means something is missing.
+
+The backend check differs by direction.
+
+**etcd → PostgreSQL.** Confirm the rows landed in Postgres — see [Connecting to the database](#connecting-to-the-database) for the connection:
+
+```sql
+SELECT kind, count(*) FROM resources WHERE deleted_at IS NULL GROUP BY kind;
+```
+
+**PostgreSQL → etcd.** Do not run that query. `helm uninstall aeos-apiserver` leaves the `resources` table in place (see [Uninstall and cleanup](#uninstall-and-cleanup)), so it still returns the pre-rollback rows and reads as a pass even if nothing reached etcd. Confirm etcd is serving instead:
+
+```bash
+# The aggregation layer no longer claims the group-version path.
+kubectl get apiservice v1alpha1.aeos.pankajpatel-123.github.io v1prealpha1.aeos.pankajpatel-123.github.io
+# (NotFound)
+
+# The CRDs are back, so the counts above came from etcd.
+kubectl get crd -o name | grep aeos.pankajpatel-123.github.io
+```
+
+Finally, run a query against a migrated agent. This is the check that matters: it proves the controller can resolve the agent's model, tools, and secret references in the new backend, which counting rows does not.
+
+```bash
+kubectl get agents -A                      # pick a migrated agent
+aeos query agent/<name> "Reply with OK."
+```
+
+A response means the migration works end to end. An error naming a missing model, tool, or secret means that reference did not survive — re-check the export for that kind.
+
+### Rolling back
+
+Roll back through the same four steps. Run step 1 against PostgreSQL first, into `aeos-export-postgres/`. Anything created while it was serving exists only there, and the `aeos-export-etcd/` directory holds the pre-switch state you must not overwrite. Then run the switch below, and import `aeos-export-postgres/` in step 3.
+
+```bash
+# The chart owns both APIServices, so this deregisters them.
+helm uninstall aeos-apiserver -n aeos-system
+kubectl get apiservice v1alpha1.aeos.pankajpatel-123.github.io v1prealpha1.aeos.pankajpatel-123.github.io
+# (NotFound)
+
+# Re-apply the rest of your controller values alongside the backend flip.
+helm upgrade --install aeos-controller \
+  oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-controller \
+  --namespace aeos-system \
+  --set rbac.enable=true \
+  --set storage.backend=etcd
+```
+
+Removing the APIServices releases the group-version path. If the CRDs were kept, the original etcd resources are reachable again as they were before the switch; if they were deleted, the etcd-mode controller chart reinstalls the CRDs empty. Either way, import `aeos-export-postgres/` to bring across everything created while PostgreSQL was serving. Use `--upsert` when the CRDs were kept, since the pre-switch resources are already there. Re-create any AeosConfig by hand: the aggregated apiserver never served it, so it is not in the export.
+
+`helm uninstall aeos-apiserver` drops the `aeos_cdc` publication and any legacy slot but leaves the `resources` table, so the PostgreSQL copy survives a rollback and the migration can be retried in either direction. See [Uninstall and cleanup](#uninstall-and-cleanup).
+
+## Security model
+
+The aggregated apiserver enforces the same access control as the rest of the cluster:
+
+- **Delegated authentication and authorization.** Every request is authenticated against the kube-apiserver (TokenReview and requestheader/front-proxy identity) and authorized via SubjectAccessReview, so Kubernetes RBAC on `aeos.pankajpatel-123.github.io` resources applies to direct service access as well as to the kubectl path. Health endpoints (`/healthz`, `/readyz`, `/livez`) stay unauthenticated. Set `AEOS_APISERVER_AUTH_MODE=off` (for example via `extraEnv`) only for local development outside a cluster.
+- **Verified serving TLS.** With `certManager.enabled` (the default), cert-manager issues the serving certificate for the `aeos-apiserver` service, mounts it into the pod, and injects the CA into both APIServices — the kube-apiserver verifies the aggregated apiserver's identity instead of `insecureSkipTLSVerify`. The certificate rotates through cert-manager and the server reloads it without a restart. Setting `certManager.enabled=false` restores the previous behavior (ephemeral self-signed certificate, unverified proxy channel) for clusters without cert-manager.
+- **Optional NetworkPolicy.** `networkPolicy.enabled=true` restricts ingress to the serving and health ports; use `networkPolicy.extraIngressFrom` to pin the allowed sources for the serving port (the origin of kube-apiserver traffic depends on your CNI, which is why this is off by default).
+- **Audit log.** `audit.enabled` (default `true`) makes the aggregated apiserver emit its own Kubernetes audit trail as JSON on stdout, at `Metadata` level by default. Because the records are produced in-process they cover the direct service path too. A policy file is mandatory when audit is enabled — without one the upstream backend records nothing, so the apiserver refuses to start rather than report audit as active while emitting nothing; the chart always mounts one. Tune with `audit.level` or supply a full `audit.policy`. Note that `Request`/`RequestResponse` levels put request and response bodies — including Query `.spec.input` — into your log pipeline.
+- **Policy enforcement.** The host kube-apiserver runs no webhook chain on aggregated resources, so this apiserver enforces policy itself, two independent ways. A native `ValidatingAdmissionPolicy` (CEL) is evaluated in-process (`policy.cel.enabled`, default `true`) and requires the **host cluster at k8s ≥1.30**. The webhook admission plugins can also be run here (`policy.thirdPartyWebhooks.enabled`, default `false`), which makes Kyverno/Gatekeeper webhook configurations fire on AEOS resources; it is off by default because it puts a synchronous webhook call on every write. Each mechanism is best-effort by default: on an older host, if the startup discovery probe never succeeds, or if the ServiceAccount lacks the watch RBAC, the apiserver logs the reason and serves with that mechanism off (AEOS's own in-process validation and audit still apply). Set `policy.cel.required=true` or `policy.thirdPartyWebhooks.required=true` to make that a startup failure instead. Policies that use `paramKind` need read access to the parameter resource via `policy.extraParamRules` unless the parameters live in ConfigMaps or Secrets, which are already granted.
+
+## Availability and multi-replica behaviour
+
+The chart defaults to two replicas, a PodDisruptionBudget (`minAvailable: 1`) and a `topologySpread` rule that prefers different nodes. When the aggregated apiserver is unavailable, the `aeos.pankajpatel-123.github.io` APIService goes unavailable, which degrades kube-apiserver API discovery and the garbage-collection and namespace controllers **cluster-wide** — a standard Kubernetes aggregation-layer failure mode, not something specific to AEOS. A single replica is a cluster-wide single point of failure during pod restarts, node drains, and crashes, so do not lower `replicas` to 1 in production.
+How multiple replicas behave:
+
+- **API serving is active-active.** Every replica serves reads and writes directly against Postgres. Requests reach more than one replica only if kube-apiserver spreads them; see [Scalability](/reference/scalability#replicas). Killing any one pod leaves the APIService available.
+- **Every replica streams WAL through its own slot.** There is no leader election. Each replica opens a temporary replication slot, so a watch served by any replica sees writes taken by any other, typically well under a second. Writes do not call `pg_notify`, so commits do not queue on the Postgres NOTIFY lock. The stream carries only the resource kind and namespace; watchers are refreshed from the `resources` table, so a dropped message delays delivery instead of losing it. The periodic relist (~120 seconds) remains as the backstop.
+- **Failover:** a replica that loses its stream or its pod needs no handover. The other replicas keep streaming, and the replacement relists every kind when it connects.
+- **Rolling update:** replicas from the previous version still read `pg_notify`, which new replicas no longer send. Until the rollout finishes, watches on the previous replicas fall back to the ~120 second relist.
+
+### Read consistency and resourceVersion
+
+The resource version is a single counter for the whole `resources` table, so every write moves it forward for every kind. Reads honour `resourceVersion` and `resourceVersionMatch` the way kube-apiserver does, and a request for a version the store has not reached is refused instead of being answered with older data:
+
+- A list with `resourceVersionMatch=NotOlderThan`, or with a `resourceVersion` and no match, returns the current state once the store has reached that version. A get with a `resourceVersion` works the same way. If the request is ahead of the store, the apiserver answers `504 Timeout` with the cause `ResourceVersionTooLarge` and a one second `Retry-After`.
+- A list with `resourceVersionMatch=Exact` can only be served at the current head, because an update overwrites the previous row. A request below the head gets `410 Gone`, the answer etcd gives for a compacted revision. A request above the head gets the `504`. kube-apiserver also reads a `resourceVersion` sent with `limit` and no match as exact; this apiserver has no older state to serve, so it treats that form as a lower bound.
+- A watch-list request (`sendInitialEvents=true`) that is ahead of the store gets a single `ERROR` event carrying the same `504` status, as kube-apiserver sends.
+- `resourceVersion=0`, or no `resourceVersion`, means any version.
+
+client-go reflectors recover from these errors by listing again at the current state. A plain watch resumed from a newer `resourceVersion` is accepted, as in kube-apiserver, and can skip changes that carry lower versions.
+
+### Watch cache
+
+Set `watchCache.enabled=true` in the chart (`AEOS_APISERVER_WATCH_CACHE_ENABLED=true` in the container) to keep every object of every kind in memory in each replica, using the `k8s.io/apiserver` cacher. The cache is loaded from PostgreSQL and then kept current by that replica's own replication slot. WatchList requests (`sendInitialEvents=true`) are served by PostgreSQL. A replica is not ready until its caches have loaded, for up to 60 seconds; after that it reports ready and reads from kinds whose cache has not loaded go to PostgreSQL.
+
+What the cache serves and what it does not:
+
+- Served from the cache: lists and gets that carry a `resourceVersion` (including `resourceVersion=0`), and watches that start from a `resourceVersion`. Watches that ask for initial events (`sendInitialEvents=true`) are served by PostgreSQL.
+- Still read from PostgreSQL: lists and gets without a `resourceVersion` (what `kubectl get` sends), paginated lists (`limit` or `continue`), every write, and requests with a field selector other than `metadata.name` and `metadata.namespace`.
+- When a write commits after a newer one (two concurrent transactions), the cache cannot replay the late row to open watches. It ends them with `410 Expired` and rebuilds from PostgreSQL, and clients list and watch again.
+
+A test on a two-replica install (minikube, PostgreSQL 16, 1000 Agents of 100 KB, default 1 Gi limit, all traffic through kube-apiserver, so one replica served it) compared the cache off and on:
+
+| | Cache off | Cache on |
+|---|---|---|
+| List with `resourceVersion=0`, 100 MB response, p50 | 1.27 s | 0.57 s |
+| List without `resourceVersion`, p50 | 1.36 s | 1.29 s |
+| Replica memory after load, before any list | 105 MB | 324 MB |
+| Replica memory peak during repeated 100 MB lists | 744 MB | 1029 MB |
+| PostgreSQL time on `resources` queries, 5 watchers and 10 updates per second for 30 s | 23.6 s | 0.5 s |
+| Watch lag p99 in the same run | 2.5 s | 46 ms |
+
+The cache does not lower the memory of a large list: the response is still built in full before it is sent, and the cache adds its own copy of the data. Size the memory limit for the whole data set plus the largest list. The 1 Gi default sat at its limit in the test above.
+
+The saving is in PostgreSQL: each watch no longer reads the whole table for its initial state. It matters most when many clients, such as controllers and dashboards, start or reconnect watches at the same time.
+
+### Watch resume window
+
+A watch resumed from a `resourceVersion` replays the changes written in the 5 seconds before that version, measured on each row's `updated_at` against the row at or below the resume version. A change with a lower version than the resume point is still delivered if it falls inside that window. The window is fixed and not configurable.
+
+A write that stalls for more than 5 seconds for a reason other than a row lock, such as a disk or CPU stall on the database, can still be missed when a watch resumes.
+
+### Write lock waits
+
+Each attempt of a create, update, status update, or delete waits at most 2 seconds for a row lock held by another write. When the wait runs out, the attempt changes nothing and the apiserver retries it, up to 3 attempts. Each retry gets a new version and timestamp, so a write that waited on a lock never commits late with an old version and falls outside the [watch resume window](#watch-resume-window). The bounds are fixed and not configurable.
+
+If all 3 attempts time out, after about 6 seconds, the write fails with `500 ServerTimeout` and `Retry-After: 1`. kubectl and client-go retry on `Retry-After` by themselves. The Python `kubernetes` client does not, so callers that use it see the error.
+
+`aeos_apiserver_write_lock_timeouts_total`, labeled by `kind`, counts every attempt that timed out, including attempts that succeeded on retry. `aeos_apiserver_storage_operations_total` with `status="lock_timeout"` counts only writes that failed after all attempts. A sustained non-zero rate means several writers are contending for the same objects, or the database is slow. See [Troubleshooting](#troubleshooting).
+
+## Backups and restore
+
+Treat the `resources` table like any other application table:
+
+- Use your provider's automated backups or `pg_dump` for ad-hoc snapshots.
+- A point-in-time restore restores AEOS state to that moment. Take care to also drop and recreate the `aeos_cdc` replication slot after a restore so the apiserver starts a fresh watch stream. Clients that still hold a resource version from after the restore point get a `504` when they list, get, or start a watch-list from it, so the restore surfaces as an error instead of silently replacing their cache. A plain watch resumed from such a version is accepted and can miss writes made after the restore, so restart AEOS controllers and other long-running clients after a restore. See [Read consistency and resourceVersion](#read-consistency-and-resourceversion).
+- Cluster-side state (Pods, Deployments owned by AEOS) is **not** restored by a Postgres restore — only the declarative resources are.
+
+## Uninstall and cleanup
+
+`helm uninstall` runs a `post-delete` hook Job that drops the `aeos_cdc` publication and any legacy `aeos_cdc` slot. Per-replica slots are temporary and disappear with their pods. A leftover legacy slot would pin WAL retention and can fill the disk. The Job connects with the same credentials as the apiserver, so the password secret must still exist when you uninstall.
+
+Confirm in the database that the slot is gone rather than trusting the Job's log line — both queries should return no rows:
+
+```sql
+SELECT slot_name, active, wal_status FROM pg_replication_slots WHERE slot_name = 'aeos_cdc';
+SELECT pubname FROM pg_publication WHERE pubname = 'aeos_cdc';
+```
+
+If the hook Job could not run (for example the database was unreachable, you removed the release with `--no-hooks`, or the password secret was deleted first), drop the slot manually:
+
+```sql
+SELECT pg_drop_replication_slot('aeos_cdc');
+DROP PUBLICATION IF EXISTS aeos_cdc;
+```
+
+If the slot was invalidated (`wal_status = 'lost'`, typically after `max_slot_wal_keep_size` was exceeded), the apiserver drops and recreates it automatically on startup.
+
+The `resources` table itself is yours — drop it manually if you are decommissioning the database, or keep it for forensic queries.
+
+## Troubleshooting
+
+**`helm install` fails with `postgresql.host is required`.** You ran the apiserver chart without supplying connection details. Set `storage.postgresql` in `.aeosrc.yaml` (the CLI passes these through) or use `--set postgresql.host=… --set postgresql.user=… --set postgresql.passwordSecretName=…` for raw helm.
+
+**`aeos install` fails with `missing 'storage.postgresql' block`.** You set `storage.backend: postgresql` in `.aeosrc.yaml` but didn't add the `storage.postgresql` block, or it's missing `host`/`user`/`passwordSecretName`. Fill in the required fields.
+
+**Apiserver pod is `CreateContainerConfigError`.** The pod is referencing a secret that doesn't exist. Confirm the secret named in `postgresql.passwordSecretName` exists in the same namespace as the release.
+
+**Apiserver crashes with `failed to connect to database: dial tcp … connect: connection refused`.** The host/port is wrong, the database isn't up yet, or a NetworkPolicy is blocking egress. The pod will restart and retry.
+
+**Apiserver logs `error retrieving resource lock`.** Leader election can't reach the Kubernetes API. Usually a transient startup issue; if it persists, check the ServiceAccount, RBAC bindings, and any egress restrictions.
+
+**APIService stuck at `False (FailedDiscoveryCheck)`.** The aggregator can't reach the apiserver Service. Check `kubectl get svc -n aeos-system aeos-apiserver`, verify pods are 1/1, and confirm no NetworkPolicy blocks port 6443 from the kube-apiserver.
+
+**`kubectl get agents` returns "the server doesn't have a resource type ...".** The APIService is not registered or not Available. Look at `kubectl get apiservice v1alpha1.aeos.pankajpatel-123.github.io -o yaml`.
+
+**Writes fail with `ServerTimeout` and `Retry-After: 1`.** A write waited more than 2 seconds for a row lock on each of its 3 attempts. Check `aeos_apiserver_write_lock_timeouts_total` by `kind` to see which resource is contended, then look for the blocker in Postgres: `SELECT pid, pg_blocking_pids(pid) AS blocked_by, state, query FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;`. See [Write lock waits](#write-lock-waits).
+
+**Resources don't appear after `kubectl apply`, but no error.** Check `kubectl get events -A`. Confirm the apiserver pod is running and the replication slot exists in Postgres (`SELECT slot_name, active, wal_status FROM pg_replication_slots`).

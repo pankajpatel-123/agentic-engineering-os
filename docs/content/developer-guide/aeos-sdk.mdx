@@ -1,0 +1,89 @@
+---
+title: AEOS SDK
+description: Python SDK for AEOS Kubernetes resources
+---
+
+# AEOS SDK
+
+The AEOS Python SDK provides programmatic access to AEOS Kubernetes resources.
+
+## Installation
+
+Install via `uv` or `pip`:
+
+```bash
+# Install via uv:
+uv add "aeos-sdk @ https://github.com/pankajpatel-123/agentic-engineering-os/releases/download/v0.1.31/aeos_sdk-0.1.31-py3-none-any.whl"
+
+# or pip:
+pip install https://github.com/pankajpatel-123/agentic-engineering-os/releases/download/v0.1.31/aeos_sdk-0.1.31-py3-none-any.whl
+```
+
+Or directory add to your `pyproject.toml`:
+
+```toml
+[tool.uv.sources]
+aeos-sdk = { url = "https://github.com/pankajpatel-123/agentic-engineering-os/releases/download/v0.1.31/aeos_sdk-0.1.31-py3-none-any.whl" }
+```
+
+Or `requirements.txt`:
+
+```
+aeos-sdk @ https://github.com/pankajpatel-123/agentic-engineering-os/releases/download/v0.1.31/aeos_sdk-0.1.31-py3-none-any.whl
+```
+
+## Updating Types When CRDs Change
+
+AEOS uses Kubernetes CRDs as the source of truth. When CRDs change, types must be updated through the stack.
+
+Changes to the CRDs must be reflected in the AEOS SDK, these changes must then be reflected in consumers of the SDK such as the AEOS APIs, and consumers of those APIs, such as the AEOS dashboard.
+
+Mechanically, the process works like this:
+
+```bash
+# Changes are made in the aeos CRDs at:
+#   config/crd/bases/*.yaml:
+
+# The Python SDK is regenerated from the CRDs. The CRDs are converted into
+# an OpenAI spec and then this regenerated the aeos sdk types:
+make aeos-sdk-build
+
+# Consumers of the aeos api update their code. When a CRD change is made and the
+# sdk is regenerated, the aeos-api models must be updated (manually).
+# After this, the aeos-api can be built:
+make aeos-api-build
+
+# This generates the services/aeos-api/openapi.json, based on the FastAPI models.
+
+# Finally, the aeos dashboard can have its Typescript types automatically updated
+# based on the new aeos-api routes and models. Run from aeos-dashboard/aeos-dashboard:
+cp ../../aeos-api/openapi.json ../out/
+npm run generate:api
+
+# This generates: lib/api/generated/types.ts
+```
+
+## Local Development Workflow
+
+When developing new functionality in `aeos-sdk`, follow this workflow:
+
+1. Add new functionality to overlay files in `lib/aeos-sdk/gen_sdk/overlay/python/aeos_sdk/`.
+
+2. Build & Test - Run `make aeos-sdk-build` to generate the wheel file, then `make aeos-sdk-test` to verify changes work correctly.
+
+3. Use in Services - Copy the generated wheel to your service's `out/` directory and test with `devspace dev` to verify integration. The service will automatically use the local wheel file instead of the PyPI version.
+
+## Production Deployment
+
+1. Deploy to PyPI - Trigger deployment via GitHub Actions to publish new version to PyPI.
+
+2. Update Services - Update consuming services' `pyproject.toml` to use the new aeos-sdk version, then rebuild and deploy.
+
+
+## Adding Custom SDK Functionality
+
+To add custom functionality to the AEOS SDK, place Python modules in `lib/aeos-sdk/gen_sdk/overlay/python/aeos_sdk/` and run `make aeos-sdk-build`. The build system automatically tracks overlay files and rebuilds when they change, copying them into the generated SDK package.
+
+## Usage
+
+Online documentation is work in progress [ticket AAS-2658]. For usage examples, see the [aeos-apis service](https://github.com/pankajpatel-123/agentic-engineering-os/tree/main/services/aeos-api).

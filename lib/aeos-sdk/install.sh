@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+OUT_DIR="../../out/aeos-sdk"
+PY_SDK_DIR="$OUT_DIR/py-sdk"
+OPENAPI_FILE="$OUT_DIR/openapi.yaml"
+
+OVERLAY_DIR="./gen_sdk/overlay/python"
+
+CRD_GLOBS=(
+  "../../aeos/config/crd/bases/*.yaml"
+  "../../aeos/config/crd/bases/*.yml"
+  "../../aeos/crds/*.yaml"
+  "../../aeos/crds/*.yml"
+  "../../services/**/crd/*.yaml"
+  "../../services/**/crd/*.yml"
+)
+
+# Get PEP 440 normalized version for wheel filename (e.g., 0.1.58-rc.3 -> 0.1.58rc3)
+PEP440_VERSION=$(cat ../../version.txt | sed 's/-rc\.\([0-9]*\)/rc\1/;s/-rc$/rc0/')
+WHEEL_NAME="aeos_sdk-${PEP440_VERSION}-py3-none-any.whl"
+
+if [[ -e "$OUT_DIR/py-sdk/dist/$WHEEL_NAME" ]]; then
+  echo ">> AEOS SDK Already built - skipping"
+  exit 0
+fi
+
+mkdir -p "$PY_SDK_DIR"
+mkdir -p "$(dirname "$OPENAPI_FILE")"
+
+CRD_FILES=()
+for g in "${CRD_GLOBS[@]}"; do
+  for f in $g; do
+    if [[ -f "$f" ]]; then
+      CRD_FILES+=("$f")
+    fi
+  done
+done
+
+if [[ ${#CRD_FILES[@]} -eq 0 ]]; then
+  echo "No CRD files found"
+  exit 1
+fi
+
+uv run python crd_to_openapi.py "${CRD_FILES[@]}" > "$OPENAPI_FILE"
+
+npm ci
+
+./retry.sh npx @openapitools/openapi-generator-cli generate \
+  -i "$OPENAPI_FILE" \
+  -g python \
+  -o "$PY_SDK_DIR" \
+  --package-name aeos_sdk
+
+if [[ -d "$OVERLAY_DIR" ]]; then
+  tar -C "$OVERLAY_DIR" -cf - . | tar -C "$PY_SDK_DIR" -xf -
+else
+  echo "Overlay directory not found: $OVERLAY_DIR - skipping"
+fi
+
+uv run python generate_aeos_clients.py -v "$OPENAPI_FILE" \
+  > "$PY_SDK_DIR/aeos_sdk/versions.py"
+
+mkdir -p "$PY_SDK_DIR/test"
+uv run python generate_aeos_clients.py -t "$OPENAPI_FILE" \
+  > "$PY_SDK_DIR/test/test_aeos_client.py"
+
+uv sync
+
+pushd "$PY_SDK_DIR" >/dev/null
+
+rm -f setup.py setup.cfg
+
+uv run python -m build .
+popd >/dev/null

@@ -1,0 +1,37 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Model
+metadata:
+  name: qwen3b-local
+  namespace: default
+  annotations:
+    # Pricing information in USD per million tokens
+    pricing.aeos.pankajpatel-123.github.io/input-cost: "0.000"     # Free for local Ollama deployment
+    pricing.aeos.pankajpatel-123.github.io/output-cost: "0.000"    # Free for local Ollama deployment
+    pricing.aeos.pankajpatel-123.github.io/currency: "USD"
+    pricing.aeos.pankajpatel-123.github.io/unit: "per-million-tokens"
+
+    # Model characteristics for cost optimization
+    model.aeos.pankajpatel-123.github.io/parameters: "8B"
+    model.aeos.pankajpatel-123.github.io/context-window: "32768"
+    model.aeos.pankajpatel-123.github.io/deployment-type: "in-cluster"
+    model.aeos.pankajpatel-123.github.io/provider: "ollama"
+
+    # Performance metrics for SLA planning
+    performance.aeos.pankajpatel-123.github.io/avg-tokens-per-second: "45"
+    performance.aeos.pankajpatel-123.github.io/memory-usage: "5.2GB"
+    performance.aeos.pankajpatel-123.github.io/cpu-cores: "4"
+
+    # Operational metadata
+    ops.aeos.pankajpatel-123.github.io/last-updated: "2025-09-18"
+    ops.aeos.pankajpatel-123.github.io/cost-tier: "free"
+    ops.aeos.pankajpatel-123.github.io/recommended-use: "development,testing,analysis"
+spec:
+  config:
+    openai:
+      apiKey:
+        value: not-used
+      baseUrl:
+        value: http://ollama.default.svc.cluster.local:11434/v1
+  model:
+    value: qwen3:8b
+  type: openai

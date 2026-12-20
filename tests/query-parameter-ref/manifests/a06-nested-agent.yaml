@@ -1,0 +1,20 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: test-agent-nested
+spec:
+  modelRef:
+    name: mock-gpt-4.1
+  prompt: |
+    You are {{.agent_name}} with role {{.agent_role}}.
+  parameters:
+    # This references a query parameter that itself uses valueFrom
+    - name: agent_name
+      valueFrom:
+        queryParameterRef:
+          name: name_from_config
+    # This references a query parameter from secret
+    - name: agent_role
+      valueFrom:
+        queryParameterRef:
+          name: role_from_secret

@@ -1,0 +1,47 @@
+# Mock OpenAI server using mock-llm (https://github.com/dwmkerr/mock-llm)
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: ($namespace)
+  name: mock-openai
+spec:
+  selector:
+    app: mock-openai
+  ports:
+  - port: 80
+    targetPort: 6556
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  namespace: ($namespace)
+  name: mock-openai
+  labels:
+    app: mock-openai
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: mock-llm
+    image: ghcr.io/dwmkerr/mock-llm:0.1.28@sha256:1ec9b5f5ff2e1ad5888bcb4ae45e9c34e2bf9ed4d49387c5d4d38139716367c2
+    resources:
+      requests: {cpu: 25m, memory: 32Mi}
+      limits: {cpu: 500m, memory: 512Mi}
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    ports:
+    - containerPort: 6556
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 6556
+      initialDelaySeconds: 2
+      periodSeconds: 5

@@ -1,0 +1,35 @@
+{{- if not (has .Values.controllerSecretAccess (list "none" "read" "write")) }}{{ fail "invalid controllerSecretAccess" }}{{ end }}
+{{- if ne .Values.controllerSecretAccess "none" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aeos-controller-secrets
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  {{- if eq .Values.controllerSecretAccess "write" }}
+  - create
+  - update
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aeos-controller-secrets
+  namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aeos-controller-secrets
+subjects:
+- kind: ServiceAccount
+  name: aeos-controller
+  namespace: {{ .Release.Namespace | quote }}
+{{- end }}

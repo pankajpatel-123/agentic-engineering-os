@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-query-fallback-ttl
+spec:
+  input: "test fallback ttl when no aeosconfig"
+  target:
+    type: agent
+    name: placeholder-agent

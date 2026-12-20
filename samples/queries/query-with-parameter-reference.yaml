@@ -1,0 +1,24 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: query-with-parameter-reference
+spec:
+  prompt: Your name is {{.agent_name}}.
+  parameters:
+    - name: agent_name
+      valueFrom:
+        queryParameterRef:
+          name: agent_name
+---
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: query-with-parameter-reference
+spec:
+  input: "What's your name?"
+  target:
+    type: agent
+    name: query-with-parameter-reference
+  parameters:
+    - name: agent_name
+      value: "QueryAgent123"

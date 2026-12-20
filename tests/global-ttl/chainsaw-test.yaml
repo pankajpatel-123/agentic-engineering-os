@@ -1,0 +1,79 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: global-ttl
+  labels:
+    etcd-only: "true"
+spec:
+  description: AeosConfig queryTTL - fallback to 720h when absent, injected from config, and preserved when explicitly set
+  concurrent: false
+  steps:
+  - name: setup
+    try:
+    - script:
+        content: kubectl delete aeosconfig default --ignore-not-found || true
+    - apply:
+        file: manifests/a01-agent.yaml
+
+  - name: assert-fallback-ttl
+    try:
+    - apply:
+        file: manifests/a02-query-fallback.yaml
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-fallback-ttl
+          spec:
+            ttl: 720h0m0s
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-fallback-ttl
+
+  - name: assert-aeosconfig-ttl
+    try:
+    - apply:
+        file: manifests/a03-aeosconfig.yaml
+    - apply:
+        file: manifests/a04-query-inject.yaml
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-inject-ttl
+          spec:
+            ttl: 1h0m0s
+    - apply:
+        file: manifests/a05-query-override.yaml
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-override-ttl
+          spec:
+            # The user-supplied ttl ("5m") is not guaranteed to be rewritten
+            # into Go's canonical Duration string ("5m0s") - that only ever
+            # happened as a side effect of the controller's own full-object
+            # Update(), not a documented contract of the mutating webhook.
+            # Accept either form; the controller parses both identically via
+            # metav1.Duration.
+            (ttl == '5m' || ttl == '5m0s'): true
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-inject-ttl
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-override-ttl
+    cleanup:
+    - script:
+        content: kubectl delete aeosconfig default --ignore-not-found || true

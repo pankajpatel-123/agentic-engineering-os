@@ -1,0 +1,10 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: blog
+spec:
+  input: "Create a blog post with title 'Testing AEOS' and body 'This is a test post created by AEOS agent'"
+  target:
+    type: agent
+    name: blog
+  ttl: 5m

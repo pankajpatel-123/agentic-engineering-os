@@ -1,0 +1,83 @@
+{{- if .Values.restrictedRoles }}
+{{- $chart := index .Subcharts "argo-workflows" }}
+{{- range $component := list "controller" "server" }}
+{{- $settings := index $chart.Values $component }}
+{{- if and (not $settings.rbac.create) (or (eq $component "controller") $settings.enabled) }}
+{{- if not $chart.Values.singleNamespace }}{{ fail "Restricted Argo roles require singleNamespace" }}{{ end }}
+{{- $name := include (printf "argo-workflows.%s.fullname" $component) $chart }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  {{- if eq $component "controller" }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "persistentvolumeclaims/finalizers"]
+    verbs: ["get", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list"]
+  {{- if $.Values.allowAgentCARead }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["argo-workflows-agent-ca-certificates"]
+    verbs: ["get"]
+  {{- end }}
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows", "workflows/finalizers", "workflowtasksets", "workflowtasksets/finalizers", "workflowtasksets/status", "workflowartifactgctasks"]
+    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtemplates", "workflowtemplates/finalizers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults", "workflowtaskresults/finalizers"]
+    verbs: ["list", "watch", "deletecollection"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["cronworkflows", "cronworkflows/finalizers"]
+    verbs: ["get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["workflow-controller", "workflow-controller-lease"]
+    verbs: ["get", "watch", "update", "patch", "delete"]
+  {{- else }}
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["eventsources", "sensors", "workflows", "workfloweventbindings", "workflowtemplates", "cronworkflows"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include (printf "argo-workflows.%sServiceAccountName" $component) $chart }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- end }}

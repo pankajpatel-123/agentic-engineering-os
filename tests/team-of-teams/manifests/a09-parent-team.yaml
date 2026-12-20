@@ -1,0 +1,11 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: parent-team
+spec:
+  strategy: sequential
+  members:
+    - type: team
+      name: research-team
+    - type: team
+      name: synthesis-team

@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: custom-headers-query
+spec:
+  input: What is 2 plus 2?
+  target:
+    type: agent
+    name: headers-test-agent

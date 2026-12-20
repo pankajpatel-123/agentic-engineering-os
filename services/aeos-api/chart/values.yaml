@@ -1,0 +1,257 @@
+# AEOS API chart values
+
+# Global annotations added to all resources
+global:
+  annotations:
+    aeos.pankajpatel-123.github.io/service: aeos-api
+
+# Application configuration
+app:
+  name: aeos-api
+  image:
+    repository: ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-api
+    # tag defaults to .Chart.AppVersion if not specified
+    pullPolicy: IfNotPresent
+  
+  # Resource configuration
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "250m"
+    limits:
+      memory: "1Gi"
+      cpu: "500m"
+
+  # L2 FIX: Pod security context for hardening
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  # L2 FIX: Container security context for hardening
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+  # Environment variables - often useful to allow other websites to hit the
+  # APIs - not suitable for production environments.
+  env:
+    - name: CORS_ORIGINS
+      value: "*"
+    # Authentication environment variables
+    - name: OIDC_ISSUER_URL
+      value: ""
+    # Expected JWT audience. Accepts a single value or a comma-separated list
+    # (e.g. "app-a,app-b"); a token passes if its aud matches any of them.
+    - name: OIDC_APPLICATION_ID
+      value: ""
+    # AUTH_MODE options:
+    # - "sso": OIDC/JWT authentication only
+    # - "basic": API key basic authentication only  
+    # - "hybrid": Both OIDC/JWT and basic authentication (recommended for production)
+    # - "open": No authentication (development only)
+    - name: AUTH_MODE
+      value: "open"
+    # Proxy timeout configuration
+    # Timeout in seconds for proxy requests to A2A, MCP servers and services
+    # Default: 10.0 seconds
+    - name: PROXY_TIMEOUT
+      value: "10.0"
+    # Maximum accepted file-gateway upload size, in bytes
+    # Applies only to file-gateway uploads, not to A2A or MCP proxy traffic
+    # Default: 1048576 (1 MB), matching the dashboard's client-side limit
+    - name: PROXY_MAX_UPLOAD_BYTES
+      value: "1048576"
+    # In-cluster Argo Server URL used to list workflows sorted by start time
+    # Empty uses the Kubernetes API. If Argo Server requires login (--auth-mode=client
+    # or sso), set argoServer.tokenFile to a token file, e.g. the service account token
+    # Resolves in the aeos-api namespace; use argo-workflows-server.<namespace> otherwise
+    - name: ARGO_SERVER_URL
+      value: "http://argo-workflows-server:2746"
+    # A2A Gateway environment variables
+    # These configure the external URLs advertised in agent cards (.well-known/agent.json)
+    # Must match your external routing configuration (HTTPRoute/Ingress)
+    - name: AEOS_A2A_AGENT_CARD_PORT
+      value: "8000"
+    - name: AEOS_A2A_AGENT_CARD_HOST
+      value: "aeos-api.127.0.0.1.nip.io"
+    - name: AEOS_A2A_AGENT_CARD_PROTOCOL
+      value: "http"
+    # AEOS_A2A_AGENT_CARD_PATH is optional - leave empty for root path
+    # - name: AEOS_A2A_AGENT_CARD_PATH
+    #   value: ""
+    # Read-only mode - set to "true" to disable write operations
+    - name: READ_ONLY_MODE
+      value: "false"
+    - name: API_KEY_RETENTION_SECONDS
+      value: "7776000"
+    - name: API_KEY_REAPER_INTERVAL_SECONDS
+      value: "3600"
+    - name: API_KEY_LAST_USED_INTERVAL_SECONDS
+      value: "300"
+    # MCP authorization endpoints. Leave AEOS_API_PUBLIC_CALLBACK_URL unset to
+    # disable the four /api/v1/mcp-servers/{name}/auth/* endpoints (they will
+    # return 503). When set, the URL MUST be https unless the host is a
+    # loopback literal (127.0.0.1, [::1] bracketed per RFC 3986 §3.2.2, or
+    # localhost). The path /v1/mcp/auth/callback is appended automatically
+    # if the configured URL has no path.
+    # The default is a loopback literal, which RFC 8252-strict IdPs (Notion,
+    # Google) accept as an OAuth redirect_uri. `aeos mcp auth login` already
+    # port-forwards aeos-api to 127.0.0.1:34780, so the IdP redirect reaches
+    # aeos-api through that forward with no manual setup. A non-literal host
+    # that merely resolves to loopback (e.g. nip.io) is rejected by strict IdPs.
+    # Dashboard-only flows need a manual loopback port-forward or a public https
+    # ingress. Override with a public https ingress URL for real deployments.
+    - name: AEOS_API_PUBLIC_CALLBACK_URL
+      value: "http://127.0.0.1:34780/v1/mcp/auth/callback"
+    # Optional: base URL of the dashboard, used to redirect the browser back
+    # after a dashboard-initiated MCP auth flow. The redirect target is
+    # <AEOS_API_DASHBOARD_URL>/mcp, so this value MUST include any path prefix
+    # under which the dashboard is served (e.g. behind an X-Forwarded-Prefix).
+    # Same scheme rules as AEOS_API_PUBLIC_CALLBACK_URL: https, unless the host
+    # is a loopback literal (127.0.0.1, [::1] bracketed, or localhost) which may
+    # use http. Required only for the dashboard redirect-completion path; the
+    # CLI flow is unaffected. When unset, dashboard flows fall back to the HTML
+    # completion page.
+    # The default is the local devspace dashboard host, which resolves to
+    # loopback (so http is permitted). Override with a public https ingress URL
+    # for real deployments.
+    - name: AEOS_API_DASHBOARD_URL
+      value: "http://dashboard.default.127.0.0.1.nip.io:8080"
+    # Optional tuning knobs (defaults shown). All accept positive integers.
+    # - name: AEOS_API_MCP_AUTH_CACHE_TTL_SECONDS
+    #   value: "600"
+    # - name: AEOS_API_MCP_AUTH_DCR_TIMEOUT_SECONDS
+    #   value: "15"
+    # - name: AEOS_API_MCP_AUTH_TOKEN_TIMEOUT_SECONDS
+    #   value: "15"
+    # Readiness probe tuning (default shown). aeos-api checks the Kubernetes
+    # API in the background every interval and /ready reports the last result.
+    # The readiness probe failureThreshold absorbs a single failed check while
+    # the interval stays below periodSeconds x failureThreshold (15s).
+    # - name: AEOS_API_READINESS_CHECK_INTERVAL_SECONDS
+    #   value: "10"
+  # Optional: Import entire secrets/configmaps as env vars
+  # envFrom:
+  #   - secretRef:
+  #       name: azure-openai-secret
+  #       optional: true
+
+# Number of replicas. Ignored when autoscaling is enabled. Extra PVCs are
+# ReadWriteOnce, so mounting one limits the Deployment to a single node.
+replicaCount: 1
+
+# HorizontalPodAutoscaler. When enabled, the Deployment omits replicas and the
+# HPA owns the count. Requires metrics-server in the cluster.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  # Absolute per-pod CPU target. A pod saturates near the 500m limit, so 300m
+  # scales out before requests start queueing. Wins over the percentage target.
+  targetCPUAverageValue: 300m
+  # Percentage of requests.cpu. Used only when targetCPUAverageValue is empty.
+  targetCPUUtilizationPercentage: ""
+  # targetMemoryUtilizationPercentage: 80
+
+# PodDisruptionBudget. Rendered only when more than one replica is configured
+# (replicaCount, or autoscaling.minReplicas when autoscaling is enabled), so a
+# single replica never blocks node drains.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Spreads replicas across nodes. ScheduleAnyway keeps pods schedulable on
+# single-node clusters.
+topologySpread:
+  enabled: true
+  maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway
+
+# Service configuration
+service:
+  name: aeos-api
+  type: ClusterIP
+  port: 80
+  targetPort: 8000
+
+# Ingress configuration (legacy routing method)
+# Disabled by default. Use this for traditional Kubernetes Ingress routing.
+# For newer deployments, consider using HTTPRoute (below) with Gateway API instead.
+ingress:
+  enabled: false
+  className: ""  # e.g., "nginx", "traefik", "kong"
+  annotations:
+    # Security headers for clickjacking protection (M1) and general hardening (L3)
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Frame-Options: DENY";
+      more_set_headers "Content-Security-Policy: frame-ancestors 'none'";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-XSS-Protection: 1; mode=block";
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
+      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
+    # kubernetes.io/ingress.class: nginx
+    # kubernetes.io/tls-acme: "true"
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: aeos-api.example.local
+      paths:
+        - path: /
+          pathType: ImplementationSpecific
+  tls: []
+  #  - secretName: aeos-api-tls
+  #    hosts:
+  #      - aeos-api.example.local
+
+# HTTPRoute configuration (Gateway API - modern routing method)
+# Disabled by default. This is the preferred routing method for Kubernetes 1.23+
+# with Gateway API CRDs installed. Example values below show localhost development setup.
+httpRoute:
+  enabled: false
+  annotations: {}
+    # Custom annotations can be added here
+  # Gateway references
+  parentRefs:
+    - name: localhost-gateway
+      namespace: aeos-system
+  # Hostnames this route matches
+  hostnames:
+    - "aeos-api.default.127.0.0.1.nip.io"
+
+# Impersonation configuration
+# When enabled, SSO/JWT-authenticated requests use K8s user impersonation
+# so that RBAC rules apply to the actual user, not the aeos-api service account.
+impersonation:
+  enabled: false
+  fallback: false
+  usernameClaim: email
+  groupsClaim: groups
+  prefix: ""
+
+argoServer:
+  tokenFile: ""
+
+# Restricts aeos-api's configmap writes to the ones it owns - RBAC cannot.
+# Needs ValidatingAdmissionPolicy (Kubernetes 1.30+); skipped where absent.
+configMapPolicy:
+  enabled: true
+
+# Network policy configuration
+networkPolicy:
+  enabled: false
+  allowNamespaces: []
+
+# Service account configuration
+serviceAccount:
+  allowWorkflowPodDeletion: false
+  allowSecretManagement: false
+  allowConfigMapWrites: false
+  name: aeos-api-sa
+  create: true

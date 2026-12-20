@@ -1,0 +1,1048 @@
+import { Callout } from 'nextra/components'
+
+# Upgrading
+
+AEOS uses [Semantic Versioning](https://semver.org/). The technical details are in the [semantic versioning specification](https://semver.org/). Briefly, they are:
+
+1. The `v0.1.x` version line is the initial API unstable development phase of a project, breaking changes can occur on new releases.
+2. From `v0.2.x` onwards, breaking changes are fully documenting in this guide, without migration instructions.
+3. Patch releases (e.g. `v0.2.1` to `v0.2.2` or `v0.2.x`) do not introduce breaking changes, and should have no special instructions to follow.
+4. Minor releases (e.g. `v0.2.2` to `v0.3.0`) introduce small changes. Minor workaround might be needed, and the [changelog](https://github.com/pankajpatel-123/agentic-engineering-os/blob/main/.github/CHANGELOG.md) should be checked.
+5. Minor releases prior to `v0.1.0` (e.g. `v0.3.0` to `v0.4.0`) may introduce backwards incompatible behavior changes, which are documented in this guide with migration instructions.
+
+A detailed record of every change is documented in [`CHANGELOG.md`](https://github.com/pankajpatel-123/agentic-engineering-os/blob/main/.github/CHANGELOG.md).
+
+## Installing a New Version of AEOS
+
+Two scenarios are covered here: upgrading an existing AEOS installation in place, and migrating resources to a different cluster.
+
+### Upgrading in place
+
+To move an existing cluster to a new AEOS version, reinstall with `--aeos-version`:
+
+```bash
+aeos install -y --aeos-version 0.1.65
+```
+
+Useful flags:
+
+- `--marketplace-version <version>` — pin the marketplace chart version
+
+Run `aeos install --help` for the full list.
+
+Your CRD instances (agents, models, teams, tools, mcpservers, a2aservers, queries, memories, executionengines, a2atasks) are **preserved automatically** across the upgrade. The AEOS CRDs are installed with the `helm.sh/resource-policy: keep` annotation, so they survive `aeos uninstall` and are adopted by the reinstall. Non-AEOS resources (for example, Argo `WorkflowTemplate`s) are not touched by AEOS's Helm releases at all.
+
+<Callout type="info">
+What is not preserved:
+- **Broker state** — `aeos-broker` is an in-memory event bus by default; messages, chunks, traces, events, sessions, and any conversation history held there are wiped when the broker pod restarts. Exceptions: if the Postgres message backend is enabled (`backends.message: postgres`), **messages** persist across restarts; if the Postgres event backend is enabled (`backends.event: postgres`), **operation events** persist across restarts; if the Postgres sessions backend is enabled (`backends.sessions: postgres`), **sessions** persist across restarts; if the Redis chunks backend is enabled (`backends.chunk: redis`), in-flight **chunks** survive a restart within their TTL and can be replayed by clients reconnecting from the beginning of the stream. The other stores are still wiped.
+- **In-flight query execution** — the `Query` CRD record survives, but the executor pod processing it is gone. Such queries are typically stuck and need to be cleaned up manually.
+
+Also review the version-specific sections below for manual migration steps that apply to the version you upgraded to.
+</Callout>
+
+### Migrating to a different cluster
+
+To move resources to a new cluster, use `aeos export` on the source and `aeos import` on the destination. This flow assumes the destination has a fresh AEOS install with no overlapping resources.
+
+To move resources between storage backends within one cluster (etcd to PostgreSQL or back), see [Migrating between storage backends](/operations-guide/postgres-storage-backend#migrating-between-storage-backends), which covers the export/import ordering around the destructive backend switch.
+
+#### 1. Export from the source cluster
+
+```bash
+aeos export -o aeos-export.yaml
+```
+
+This captures `secrets`, `tools`, `models`, `agents`, `teams`, `mcpservers`, and `a2aservers`, plus the Argo workflow resources the dashboard treats as first-class: `clusterworkflowtemplates`, `workflowtemplates`, and `cronworkflows`. The export removes Kubernetes runtime metadata, status, ownership references, finalizers, and the last-applied annotation. It includes application Secrets but omits Helm release records, service account token Secrets, MCPServer-generated Tools, and A2AServer-generated Agents. The destination controllers regenerate those child resources with valid ownership.
+
+If the Argo CRDs are not installed on the source cluster, those types are warned and skipped rather than failing the export.
+
+`clusterworkflowtemplates` are cluster-scoped, so they are only included when the export is not scoped with `-n`. When you scope the export to a namespace with `-n`, they are skipped — a namespace-scoped export captures that namespace's resources, not the cluster-wide templates shared across tenants.
+
+Useful flags:
+
+- `-n, --namespace <namespace>` — export from a single namespace
+- `-t, --types <types>` — comma-separated list of resource types (e.g. `-t models,agents,teams`)
+
+<Callout type="warning">
+Not included in the default export: `queries`, `memories`, `executionengines`, `a2atasks`, and Argo `Workflow` instances (the running executions, as opposed to `WorkflowTemplate`s). These are runtime, status-bearing resources; back them up separately with `kubectl get <kind> -A -o yaml` if you need them, though restoring them onto a fresh cluster recreates a historical record rather than re-running anything.
+</Callout>
+
+#### 2. Install AEOS on the destination cluster
+
+```bash
+aeos install -y --aeos-version 0.1.65
+```
+
+#### 3. Import the exported resources
+
+```bash
+aeos import aeos-export.yaml
+```
+
+By default `aeos import` uses `kubectl create`, which errors for any resource that already exists on the destination — so a re-run after a partial import, or an import onto a cluster that already has some of these resources, fails. Pass `--upsert` to create-or-update instead (`kubectl apply`):
+
+```bash
+aeos import aeos-export.yaml --upsert
+```
+
+`--upsert` is opt-in on purpose: the default keeps erroring on conflicts so a stray import can't silently overwrite resources on a shared cluster. On completion it prints a summary of how many resources were created, configured, and unchanged.
+
+<Callout type="warning">
+`--upsert` applies the desired state in the export and can overwrite existing specs and application Secret values. Immutable-field changes, admission policies, and concurrent user updates can still make an import fail.
+</Callout>
+
+Exports created by older AEOS CLI versions may contain stale `metadata.resourceVersion` and `status` fields. Regenerate or clean those files before importing them with `--upsert`.
+
+## Unreleased
+
+### Duplicate MCP Header Names Rejected on Agents
+
+The admission webhook and `aeos-api` now reject an Agent whose `mcpserver` overrides send the same header name twice to one MCP server. Names are compared case-insensitively, after trimming whitespace, so `Authorization` and `authorization` count as the same header.
+
+| Overrides | Checked as one list |
+|-----------|---------------------|
+| No `labelSelector` | All of them together |
+| `labelSelector` exactly `matchLabels: {aeos.pankajpatel-123.github.io/name: <server>}` | Per server, together with the overrides without a `labelSelector`, because those reach every server |
+| Any other `labelSelector` | Per selector |
+
+So an Agent can no longer set a header for all MCP servers and the same header for one of them. The same name on two different servers is allowed. Query overrides are not checked.
+
+Since v0.1.72, Models and Agent `model` overrides without a `labelSelector` are checked the same way.
+
+The check runs on every create and update. Existing Agents with duplicates keep working, but any later change to them is rejected until the duplicates are removed, including label or annotation edits, `kubectl apply` and `aeos import --upsert`. The error names the server and the header, for example `spec.overrides (mcpserver, aeos.pankajpatel-123.github.io/name=github): duplicate header name: authorization`. `aeos-api` returns `422` for agent create and update requests.
+
+**Migration:**
+- Find Agents with duplicate MCP header names:
+
+```bash
+kubectl get agents -A -o json | jq -r '
+  def norm: ascii_downcase | gsub("^\\s+|\\s+$"; "");
+  def nsel: ((.labelSelector.matchLabels // {}) | length) + ((.labelSelector.matchExpressions // []) | length);
+  def scope: if (.labelSelector.matchExpressions // []) == [] and ((.labelSelector.matchLabels // {}) | keys) == ["aeos.pankajpatel-123.github.io/name"]
+    then "aeos.pankajpatel-123.github.io/name=\(.labelSelector.matchLabels["aeos.pankajpatel-123.github.io/name"])"
+    else (.labelSelector | tostring) end;
+  .items[] | . as $a
+  | [(.spec.overrides // [])[] | select(.resourceType == "mcpserver")] as $mcp
+  | [$mcp[] | select(nsel == 0) | (.headers // [])[].name | norm] as $all
+  | ([{scope: "all servers", names: $all}]
+     + ([$mcp[] | select(nsel > 0) | {scope: scope, names: [(.headers // [])[].name | norm]}]
+        | group_by(.scope)
+        | map({scope: .[0].scope, names: (map(.names) | add)})
+        | map(if (.scope | startswith("aeos.pankajpatel-123.github.io/name=")) then .names += $all else . end)))[]
+  | .scope as $s | .names | group_by(.)[] | select(length > 1)
+  | "\($a.metadata.namespace)/\($a.metadata.name) (mcpserver, \($s)): \(.[0])"'
+```
+
+- Keep one entry per header name and server in each listed Agent. To send a different value to one server, remove the header from the overrides without a `labelSelector` and set it per server instead. Update the source manifests too, so later applies and imports are not rejected.
+
+### MCP Header Overrides in the Dashboard
+
+- The agent create and edit pages have an **MCP header overrides** panel. A row for one server saves as an `mcpserver` override with `matchLabels: {aeos.pankajpatel-123.github.io/name: <server>}`; a row for **All MCP servers** saves without a selector. Overrides the panel cannot edit, such as ConfigMap values or other selectors, are kept unchanged on save.
+- Agent chats have an **MCP header overrides** panel above the message box. Its rows apply to the queries that chat sends, as Query `mcpserver` overrides, and win over the agent's own headers. Rows for one server can use your personal Secrets.
+- The agent pages offer only the header names a server lists in `spec.headers`, so a server without `spec.headers` cannot get overrides there. The chat also offers the header names the agent already overrides. In both, MCPServers that an override cannot select by name are shown but cannot be picked.
+
+### MCP Server List Returns Header Names, Secret List Returns Keys
+
+- `GET /v1/mcp-servers` items include `header_names`: the names from `spec.headers`, without values.
+- `GET /v1/secrets` items include `type` and `keys`, the names of the keys in the Secret's data, sorted. Values are never returned.
+
+## v0.2.0
+
+### Secrets Created by AEOS Carry Ownership Labels
+
+Secrets created through the dashboard, `POST /v1/secrets`, `aeos models create` and the Python SDK's `SecretClient.create_secret` now carry two labels:
+
+```yaml
+aeos.pankajpatel-123.github.io/resource-type: secret
+aeos.pankajpatel-123.github.io/scope: shared
+```
+
+The samples, the `aeos-tenant` chart's AI gateway Secret and the setup scripts create their Secrets with the same labels. `POST /v1/secrets` also rejects names that start with `u-`, sixteen lowercase hexadecimal digits and a hyphen, with a `422`, and `SecretClient.create_secret` raises `ValueError` for them.
+
+`aeos models create` used to update an existing `<model>-model-secret` with `kubectl apply` and now uses `kubectl replace`. It reads the Secret first and keeps its labels, annotations and the keys it does not manage. It refuses model names that start with the reserved `u-` prefix and stops without changes when the Secret is personal.
+
+`/v1/secrets` and the dashboard **Secrets** page serve only Secrets with both labels, as described in [`/v1/secrets` Serves Only AEOS-Labelled Secrets](#v1secrets-serves-only-aeos-labelled-secrets). References from models, MCP servers, queries and other resources resolve with or without the labels.
+
+AEOS does not label existing Secrets on upgrade, because only you know which Secrets in a namespace belong to AEOS.
+
+**Migration:**
+- Label the Secrets you want to keep managing from the dashboard or the API. For a single Secret:
+
+  ```bash
+  kubectl label secret default-model-token -n team-a \
+    aeos.pankajpatel-123.github.io/resource-type=secret aeos.pankajpatel-123.github.io/scope=shared
+  ```
+
+- To find every Secret that AEOS resources in a namespace reference, list the `secretKeyRef` names and save them to a file:
+
+  ```bash
+  NAMESPACE=team-a
+  kubectl get models.aeos.pankajpatel-123.github.io,agents.aeos.pankajpatel-123.github.io,queries.aeos.pankajpatel-123.github.io,mcpservers.aeos.pankajpatel-123.github.io,a2aservers.aeos.pankajpatel-123.github.io,memories.aeos.pankajpatel-123.github.io,tools.aeos.pankajpatel-123.github.io,executionengines.aeos.pankajpatel-123.github.io \
+    -n "$NAMESPACE" -o json \
+    | jq -r '[.. | objects | .tokenSecretRef?.name // empty] as $tokens
+             | [.. | objects | .secretKeyRef?.name // empty] - $tokens | unique[]
+             | select(test("^u-[0-9a-f]{16}-") | not)' \
+    > aeos-secrets.txt
+  ```
+
+  The list leaves out the MCP OAuth token Secrets that a `tokenSecretRef` names, even when a header also references them, because AEOS manages those itself. Review the file before labelling. Remove anything that should stay out of the shared list, such as a personal token one user passes in a query override. Then label the rest:
+
+  ```bash
+  xargs -I{} kubectl label secret {} -n "$NAMESPACE" \
+    aeos.pankajpatel-123.github.io/resource-type=secret aeos.pankajpatel-123.github.io/scope=shared --overwrite \
+    < aeos-secrets.txt
+  ```
+
+  A Secret that no longer exists, for example one an old query referenced, prints a `NotFound` error and the others are still labelled.
+- AEOS also reads some Secrets by a fixed name rather than through a reference, so the list above misses them. Label `otel-environment-variables` if you use [tenant trace routing](/developer-guide/observability#tenant-configuration).
+- Secrets you created in the dashboard before this release have no labels either. Label the ones that no resource references but you still want to see there.
+- Add the labels to Secret manifests in GitOps repositories and to scripts that run `kubectl create secret`. [Manage secrets](/user-guide/secrets) has examples.
+
+### `/v1/secrets` Serves Only AEOS-Labelled Secrets
+
+Every `/v1/secrets` route now works only on Secrets labelled `aeos.pankajpatel-123.github.io/resource-type=secret` and `aeos.pankajpatel-123.github.io/scope=shared`, plus the caller's own [personal Secrets](#personal-secrets-in-v1secrets).
+
+- `GET /v1/secrets` and the dashboard **Secrets** page leave out every other Secret in the namespace. That includes Secrets created with kubectl or GitOps without the labels, Secrets created in the dashboard before this release, Helm release records, service account tokens, AEOS API keys and MCP OAuth tokens.
+- `GET`, `PUT` and `DELETE` on `/v1/secrets/{name}` return `404` for a Secret without both labels, with the same body as for a Secret that does not exist. `PUT` and `DELETE` leave that Secret untouched.
+- `POST /v1/secrets` with the name of an existing unlabelled Secret still returns `409`.
+
+References to a Secret keep resolving whether it has the labels or not, with two exceptions described in [Personal Secrets](#personal-secrets-in-v1secrets): the API checks references it writes to a name with the reserved `u-<owner>-` prefix, and the controller and executors refuse to resolve a personal Secret outside a Query MCP server override. Otherwise the controller, the executors and the MCP header resolution in `aeos-api` read referenced Secrets directly, outside `/v1/secrets`.
+
+Secret pickers in dashboard forms list only labelled Secrets. They also accept a typed name, and a form that already references an unlabelled Secret keeps showing its name. A typed Secret needs a `token` key, which is the key the forms read.
+
+The Python SDK's `SecretClient`, also exposed as `AeosClient.secrets`, applies the same scope to `list_secrets`, `get_secret`, `update_secret` and `delete_secret`. `get_secret_value` still reads any Secret except a personal one, which it refuses unless called with `allow_personal=True`.
+
+**Migration:**
+- Label the Secrets you want to manage from the dashboard or the API, following [Secrets Created by AEOS Carry Ownership Labels](#secrets-created-by-aeos-carry-ownership-labels). A Secret appears in the list as soon as it has both labels.
+
+### Personal Secrets in `/v1/secrets`
+
+A signed-in user can create a personal Secret that only they can list, read, change and delete through `/v1/secrets`. [Personal secrets](/user-guide/secrets#personal-secrets) describes how to create and use them.
+
+- `POST /v1/secrets` accepts `"scope": "personal"`. AEOS stores the Secret as `u-<owner>-<name>`, where `<owner>` is the first sixteen hex digits of the SHA-256 of the username, and labels it `aeos.pankajpatel-123.github.io/scope=user-<owner>`. Without a user identity, for example in `open` mode or with an API key, the request returns `403`. `scope` defaults to `shared`.
+- `GET /v1/secrets` takes `?scope=shared|personal|all` and defaults to `shared`, so existing clients keep getting only shared Secrets. `personal` lists the caller's own and returns an empty list without a user identity.
+- `GET`, `PUT` and `DELETE` on `/v1/secrets/{name}` work on shared Secrets and on the caller's personal ones. Another user's personal Secret returns `404` with the same body as a Secret that does not exist.
+- A resource can reference a personal Secret through `secretKeyRef` in one place only: a header of a Query `overrides` entry with `resourceType: mcpserver` whose `labelSelector` is exactly `matchLabels: {aeos.pankajpatel-123.github.io/name: <server>}`, and only when the caller owns the Secret. Creating or updating an Agent, Model, MCPServer, A2AServer, Tool, Memory or Query through the API with any other reference to a personal Secret returns `422`.
+- That `422` has the same body whether the Secret is someone else's, does not exist, has no AEOS labels, or carries `aeos.pankajpatel-123.github.io/scope=shared` without `aeos.pankajpatel-123.github.io/resource-type=secret`. If aeos-api cannot read the Secret's labels, the request returns `500`.
+- An update checks the whole spec it is about to write, so a resource that already holds such a reference must drop it in the same request. Deletes are never blocked.
+- Shared Secrets, including promoted ones named `u-<owner>-<name>`, can be referenced anywhere. The API does not check names without the `u-<owner>-` prefix, or resources applied with `kubectl`.
+- The controller, the completions executor and the Python SDK read the same labels when they resolve a Secret. A personal Secret resolves only from a header of a Query `overrides` entry with `resourceType: mcpserver`. Anywhere else (a Model `apiKey` or `baseUrl`, an MCPServer header or `tokenSecretRef`, an Agent override, a parameter) resolution fails with an error that names the Secret and leaves out its value. Shared Secrets and Secrets without AEOS labels resolve as before.
+- The admission webhooks reject a personal Secret at apply time: in a Model value source (`apiKey`, `baseUrl` and the other provider fields), an MCPServer or ExecutionEngine `address`, and a Query or Agent parameter, on create and on update. The resource is rejected when you apply it, before it runs.
+- Resources applied with `kubectl` or GitOps get the same treatment. After the upgrade, such a resource that references a personal Secret stops resolving it.
+- Query `mcpserver` overrides are the exception: there the completions executor checks the labels and the one-server name selector and sends the header only to the MCPServer with that name, while only the API checks who owns the Secret. Any other selector, or a name that no MCPServer carries, fails the Query. A Query applied with `kubectl` can send any personal Secret in its namespace, and an override that referenced a promoted Secret resolves the personal one recreated under its name. Deleting a promoted Secret and creating a personal one with the same name does not otherwise hand its value to the resources that referenced the promoted one.
+- `SecretClient.get_secret_value` in the Python SDK raises `PersonalSecretError` for a personal Secret unless called with `allow_personal=True`. Executors should pass it only when resolving the headers of a Query `mcpserver` override whose selector is exactly `matchLabels: {aeos.pankajpatel-123.github.io/name: <server>}`, and send the header only to the MCPServer with that name.
+- Only the completions executor applies the headers of Query `mcpserver` overrides. Executors built on the Python SDK's `BaseExecutor` and `ExecutorApp` don't read Query overrides yet, so they don't send personal Secrets to MCP servers.
+- `PUT /v1/secrets/{name}` with `"scope": "shared"` turns a personal Secret into a shared one and keeps its name and value. Like any `PUT`, it replaces `description`, `alias` and `labels`, so send their current values to keep them. `"scope": "personal"` on a shared Secret returns `422`. Once promoted, the name `u-<owner>-<name>` is taken: creating a personal Secret with the same name returns `409`.
+- Secret responses carry `scope` (`shared` or `personal`) and `display_name`, the name without the `u-<owner>-` prefix.
+- The dashboard **Secrets** page lists shared Secrets and your own personal ones, with a **Scope** column. It shows each Secret by its display name, with the full name underneath when the two differ. When the dashboard runs with single sign-on, **Add secret** lets you pick **Shared** or **Personal**, and a personal Secret's page has a **Make shared** action. AEOS API must recognise the same user, or creating a personal Secret returns `403`. Secret pickers in the Model, MCP server, A2A server and agent forms still list only shared Secrets, and **Add New** next to them always creates a shared one.
+
+The username is the claim set by `IMPERSONATION_USERNAME_CLAIM` (default `email`), exactly as the identity provider sends it and without `IMPERSONATION_PREFIX`. It is case-sensitive, so `Alice@example.com` and `alice@example.com` own different Secrets. If the claim value changes for a user, their existing personal Secrets stop showing up for them; pick a claim that stays stable.
+
+### MCPServers Get a Name Label
+
+Every MCPServer carries the label `aeos.pankajpatel-123.github.io/name` set to its own name. A mutating admission webhook sets it on every create and update, whoever makes it: `/v1/mcp-servers`, `kubectl`, Helm, GitOps or the MCP OAuth endpoints. A Query or Agent `mcpserver` override can then pick one server with `labelSelector.matchLabels`. That is how a personal Secret reaches a single MCP server.
+
+- The value is always the server's name, and other labels are kept. A different value, sent in a request body or set with `kubectl`, is replaced, so one server cannot claim another server's name. A GitOps manifest that sets another value keeps showing a difference; leave the label out of manifests or set it to the server's name.
+- A name longer than 63 characters cannot be a label value. Such a server gets no name label, an update removes any name label it has, and an override cannot select it by name.
+- MCPServers created before the upgrade get the label the next time they are updated; the controller does not update them by itself. Until then an override that selects their name matches nothing: a Query whose override carries a personal Secret fails, and any other runs without those headers. To label every server in a namespace at once, touch them with `kubectl annotate mcpservers --all -n <namespace> aeos.pankajpatel-123.github.io/relabel="$(date +%s)" --overwrite`.
+- Other labels are not checked, so any server can carry a label such as `team: a` that an override selects on. That is why an override with a personal Secret is limited to the name label.
+- `GET /v1/mcp-servers` returns each server's `labels`, like the detail route already did.
+- The dashboard chat does not send personal Secrets in this release. Send them in a Query override through the API, as shown in [User authorised MCP servers](/tutorials/user-authorised-mcp-servers).
+
+### Impersonated Identities and Group Claims
+
+With `AUTH_MODE` set to `sso` or `hybrid` and user impersonation enabled, aeos-api changes how it reads the username and groups claims.
+
+aeos-api rejects a token with `401` when its username or any of its groups starts with `system:`. The check ignores case and leading whitespace, and it runs on the claim value before `IMPERSONATION_PREFIX` is applied. Kubernetes reserves the `system:` prefix for its own identities. A colon elsewhere in a value, as in `oidc:team` or `org:team:role`, is unaffected.
+
+Each element of the groups claim now reaches Kubernetes as exactly one group, including elements with commas such as the LDAP DN `cn=devs,ou=groups,dc=corp`. Earlier versions split those values on commas. If your identity provider packs several groups into one comma-separated string, for example `"groups": "team-a,team-b"`, that string is now a single group with that literal name, and RoleBindings on `team-a` or `team-b` no longer match.
+
+**Migration:**
+- Check that the identity provider does not issue usernames or groups starting with `system:`.
+- Emit the groups claim as a JSON list. Entra ID, Keycloak, Okta, Auth0 and Google already do.
+
+Nothing changes with impersonation disabled, in `open` mode, or for requests authenticated with an API key.
+
+### MCP Token Secrets Must Carry the AEOS Label
+
+aeos-api now acts on the Secret named by an MCPServer's `spec.authorization.tokenSecretRef` only if the Secret does not exist yet or carries the label `aeos.pankajpatel-123.github.io/mcp-token-secret: "true"`. Secrets that aeos-api created already have it. If the Secret exists without the label, `auth/start`, `auth/status` and `auth/logout` return `409`, the OAuth callback marks the flow failed, and the Secret is left unchanged.
+
+**Migration:**
+- Label each token Secret you created yourself, for example one applied from an earlier copy of `samples/mcp-notion.yaml`:
+
+```bash
+kubectl label secret <name> -n <namespace> aeos.pankajpatel-123.github.io/mcp-token-secret=true
+```
+
+- If `tokenSecretRef` points at a Secret that holds other data, point it at a dedicated Secret instead.
+
+### Reserved Configuration Names
+
+The configurations API no longer creates or updates a configuration named `marketplace-sources` or `aeos-export-metadata`. Those ConfigMaps belong to the marketplace and export features, and a create or update that names them returns HTTP 422. Manage marketplace sources through the marketplace endpoints or the dashboard. A configuration created under one of these names before the upgrade stays visible in the configurations list and can still be deleted through the API or the dashboard; the delete only removes a ConfigMap that carries the configuration annotation, never the marketplace or export ConfigMap itself.
+
+### Marketplace Source Credentials
+
+A marketplace source only uses the credential Secret named `marketplace-source-<source>-auth`. If its `auth.secretRef` names any other Secret, AEOS ignores the reference: the source reports `auth_error`, and updating or deleting the source leaves that Secret untouched. A source with an `auth.scheme` but no `secretRef` also reports `auth_error` instead of being fetched without credentials.
+
+**Migration:** find sources whose credential does not follow the pattern:
+
+```bash
+kubectl get configmap -A --field-selector metadata.name=marketplace-sources -o json | jq -r '
+  .items[] as $cm | ($cm.data // {}) | to_entries[] |
+  (.value | fromjson) as $v |
+  select($v.auth and ($v.auth.secretRef // "") != "marketplace-source-\(.key)-auth") |
+  "\($cm.metadata.namespace) \(.key) \($v.auth.secretRef // "-")"'
+```
+
+Re-create each one through the dashboard, or with `PATCH /api/v1/namespaces/{namespace}/marketplace-sources/{name}` carrying the full source (`url`, `displayName`, and `auth` with the credential), which stores the credential under the expected name. AEOS does not delete the old Secret; remove it yourself if nothing else uses it. For a source seeded through `marketplaceSources` in the dashboard chart, rename the Secret to `marketplace-source-<name>-auth` and set `secretRef` to match.
+
+### Cross-namespace Model and Memory references need an opt-in on the target
+
+`Agent.spec.modelRef.namespace` and `Query.spec.memory.namespace` may name another namespace only when the target `Model` or `Memory` lists the referencing namespace in the `aeos.pankajpatel-123.github.io/allowed-namespaces` annotation (a comma-separated list, or `*` for every namespace). Without it, the admission webhook rejects new `Agent` and `Query` objects and updates that change the reference, and the completions executor fails queries that use an existing reference with:
+
+```text
+cross-namespace reference to Model <namespace>/<name> is not allowed: the Model must list namespace <from> in annotation aeos.pankajpatel-123.github.io/allowed-namespaces
+```
+
+If you use either field today, annotate each target before upgrading:
+
+```bash
+kubectl annotate model <name> -n <ns> aeos.pankajpatel-123.github.io/allowed-namespaces=<comma list or *>
+kubectl annotate memory <name> -n <ns> aeos.pankajpatel-123.github.io/allowed-namespaces=<comma list or *>
+```
+
+To find the references in use:
+
+```bash
+kubectl get agents -A -o jsonpath='{range .items[?(@.spec.modelRef.namespace)]}{.metadata.namespace}/{.metadata.name} -> {.spec.modelRef.namespace}/{.spec.modelRef.name}{"\n"}{end}'
+kubectl get queries -A -o jsonpath='{range .items[?(@.spec.memory.namespace)]}{.metadata.namespace}/{.metadata.name} -> {.spec.memory.namespace}/{.spec.memory.name}{"\n"}{end}'
+```
+
+References within the same namespace, including an explicit `namespace` equal to the object's own, are unchanged.
+
+### Aggregated Apiserver Defaults to Two Replicas
+
+The `aeos-apiserver` chart now runs two replicas, a `PodDisruptionBudget` (`minAvailable: 1`) and a `topologySpread` rule (`ScheduleAnyway` on `kubernetes.io/hostname`). Requests per pod go from `10m`/`128Mi` to `100m`/`256Mi` and limits from `500m`/`256Mi` to `1`/`1Gi`, so the total request goes from `10m`/`128Mi` to `200m`/`512Mi`. Check that the cluster has the capacity before upgrading.
+
+- Releases that set `replicas: 1` keep one pod and get no `PodDisruptionBudget`.
+- `helm upgrade --reuse-values` skips the `PodDisruptionBudget` and the spread rule, because reused values do not include the new keys. Pass `--reset-then-reuse-values` to pick them up.
+- On a single-node cluster both pods land on the same node. `kubectl drain` never finishes there, because the replacement pod stays `Pending` on the cordoned node. Drain with `--disable-eviction`.
+- With `topologySpread.whenUnsatisfiable=DoNotSchedule`, `nodeTaintsPolicy: Honor` keeps tainted nodes, such as control planes, from counting as empty domains and blocking a rollout.
+
+### Aggregated Apiserver Needs One Replication Slot per Replica
+
+Every `aeos-apiserver` replica now opens its own temporary logical replication slot, and the `pg_notify` listener and the leader Lease for the WAL consumer are gone. Before upgrading, raise `max_replication_slots` and `max_wal_senders` to at least replicas + 2. With one slot, only one replica gets it, and the others serve watches from the 120 second relist until a slot is free. The only signs are an error log every 30 seconds and the slot-lag metric reporting `NaN`.
+
+- The `aeos_apiserver_notify_*` metrics are removed. Alerts and dashboards built on them stop working.
+- During the rollout, watches served by old pods fall back to the relist.
+- Slot creation waits for open write transactions on the whole PostgreSQL instance. See [PostgreSQL requirements](/operations-guide/postgres-storage-backend#postgresql-requirements) and the [chart README](https://github.com/pankajpatel-123/agentic-engineering-os/blob/main/aeos/dist/chart-apiserver/README.md).
+
+### Memory API Accepts the CRD Spec
+
+`POST /v1/memories` and `PUT /v1/memories/{name}` now take the fields of the [Memory](/reference/resources/memory) resource. The old body had `description` and `config`, which the Memory CRD does not have, so every create answered `500` and every update was silently dropped.
+
+```json
+{
+  "name": "my-memory",
+  "labels": {"team": "a"},
+  "spec": {
+    "address": {"valueFrom": {"serviceRef": {"name": "aeos-broker", "port": "http"}}},
+    "headers": [{"name": "Authorization", "value": {"valueFrom": {"secretKeyRef": {"name": "memory-credentials", "key": "token"}}}}]
+  }
+}
+```
+
+`spec.address` is required. Each address and header value takes either a non-empty `value` or a `valueFrom` with exactly one source: `secretKeyRef`, `configMapKeyRef` or `serviceRef` for the address, `secretKeyRef`, `configMapKeyRef` or `queryParameterRef` for headers. Any other body answers `422`. On `PUT`, `spec` replaces the stored spec as a whole, and `labels` and `annotations` replace the stored ones when present.
+
+Responses changed with the request. `GET /v1/memories/{name}` returns `labels`, `annotations` and `spec` instead of `description` and `config`, and list items return `labels` instead of `description`. Both removed fields were always `null`.
+
+**Migration:**
+- Clients that create or update Memories through the API should send `spec` instead of `description` and `config`.
+- Clients that read `description` or `config` from Memory responses should read `spec` or `labels`.
+
+## v0.1.73
+
+### Revoked and Expired API Keys Are Deleted After 90 Days
+
+Revoked API keys were previously kept indefinitely. aeos-api now deletes the Secret of any API key revoked or expired more than 90 days ago, checking at startup and then every hour. The first check after upgrading deletes every key already past that age, along with its creator and last-use metadata.
+
+API keys created through the API with an expiry that had no timezone still cannot authenticate, and aeos-api now logs a warning naming the key. Create a replacement key. New keys always store their expiry with a timezone.
+
+**Migration:**
+- To keep revoked and expired keys indefinitely, set `API_KEY_RETENTION_SECONDS` to `"0"` in the aeos-api chart's `app.env` before upgrading.
+- To keep a record of the key metadata, export it before upgrading:
+
+```bash
+kubectl get secrets -n <aeos-api-namespace> -l aeos.pankajpatel-123.github.io/api-key=true \
+  -o jsonpath='{range .items[*]}{.metadata.annotations.aeos\.pankajpatel-123\.github\.io/api-key-metadata}{"\n"}{end}' > api-key-metadata.jsonl
+```
+
+See [Revoked and Expired Key Retention](/developer-guide/authentication#revoked-and-expired-key-retention).
+
+### Model Base URLs Checked at Runtime
+
+The model URL rules used to run only when a Model was created or updated. A `baseUrl` read from a ConfigMap or Secret could change afterwards without being checked again. The controller now checks the resolved base URL before every availability probe, and the completions executor checks it every time it loads a Model, with the same rules as admission.
+
+A Model whose resolved base URL no longer passes gets `ModelAvailable=False` with reason `BaseURLNotAllowed`. Queries against it end in `error` with a message such as `spec.config.openai.baseUrl is not allowed by the model URL policy: hosts outside the cluster must use HTTPS`. The completions executor sends nothing to that URL. Executors built on the Python `aeos-sdk` do not run this check yet.
+
+The `aeos-completions` chart has new `modelUrlSecurity` values, off by default, with the same shape as the `aeos-controller` chart. They read `WHITELISTED_MODEL_DOMAINS` and `ALLOWED_PRIVATE_IP_RANGES` from the `model-url-security` ConfigMap in the namespace the executor runs in.
+
+**Migration:**
+- List Models that are no longer available because of the check:
+
+```bash
+kubectl get models -A -o json | jq -r '.items[]
+  | select(any(.status.conditions[]?; .type == "ModelAvailable" and .reason == "BaseURLNotAllowed"))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+- If you enabled `modelUrlSecurity.domainWhitelist` or `modelUrlSecurity.privateIPAllowlist` on `aeos-controller`, enable the same values on `aeos-completions` (keep only the `--set` lines you use):
+
+```bash
+helm upgrade aeos-completions oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-completions \
+  --namespace aeos-system \
+  --set modelUrlSecurity.domainWhitelist.enabled=true \
+  --set modelUrlSecurity.privateIPAllowlist.enabled=true \
+  --reuse-values
+```
+
+### Generic Resources API Serves CronWorkflows
+
+The generic resources API under `/v1/resources` now serves `argoproj.io/v1alpha1` `CronWorkflow` with `get`, `list`, `create`, `update` and `delete`. Since v0.1.71 these requests returned `403`. To suspend or resume a CronWorkflow, update it with `spec.suspend` set to `true` or `false`.
+
+CronWorkflow writes follow the same identity rule as the other writes on this API. With `AUTH_MODE` set to `sso` or `hybrid`, a signed-in user's write needs [user impersonation](/developer-guide/authentication#user-impersonation), and the user needs RBAC on `cronworkflows` in `argoproj.io`. API key requests and `open` mode run as the `aeos-api` service account, which the chart already allows to manage CronWorkflows.
+
+## v0.1.72
+
+### Argo Workflows Upgraded to v4.1
+
+The `argo-workflows` service now installs Argo Workflows v4.1.5 (subchart `2.0.13`), up from v3.7.2. The controller labels every run that uses `spec.workflowTemplateRef` with `workflows.argoproj.io/workflow-template` (or `workflows.argoproj.io/cluster-workflow-template`), however the run was created. The workflow runs Template filter relies on this label.
+
+Runs created before the upgrade are not relabeled, so they don't show up when filtering by template. They still appear in the unfiltered list.
+
+The executor image now comes from `argo-workflows.executor.image.nonroot: true` instead of a pinned `-nonroot` tag.
+
+**Migration:**
+- Back up Workflows and WorkflowTemplates before upgrading an existing cluster:
+
+```bash
+kubectl get workflows,workflowtemplates,cronworkflows -A -o yaml > argo-backup.yaml
+```
+
+- After the upgrade, add the template label to existing runs once:
+
+```bash
+kubectl get wf -A -o json | jq -r '.items[]
+  | select(.spec.workflowTemplateRef)
+  | (if .spec.workflowTemplateRef.clusterScope then "workflows.argoproj.io/cluster-workflow-template" else "workflows.argoproj.io/workflow-template" end) as $key
+  | select(.metadata.labels[$key] | not)
+  | "\(.metadata.namespace) \(.metadata.name) \($key) \(.spec.workflowTemplateRef.name)"' |
+while read ns name key tmpl; do
+  kubectl label wf -n "$ns" "$name" "$key=$tmpl"
+done
+```
+
+- Replace any override of `argo-workflows.executor.image.tag` with `argo-workflows.executor.image.nonroot: true`.
+
+### Generic Resources API Returns Kubernetes Errors
+
+The generic resources API under `/v1/resources` now answers with the HTTP status Kubernetes returned. Before, many errors came back as a success, with the Kubernetes `Status` object as the body.
+
+| Request | Before | Now |
+|---------|--------|-----|
+| `GET` of a missing resource | `200` with a `Status` body | `404` |
+| `GET` or list that Kubernetes refuses | `200` with a `Status` body | `403` |
+| `POST` of a resource that already exists | `200` with a `Status` body | `409` |
+| `PUT` of a missing resource, or with a stale `resourceVersion` | `200` with a `Status` body | `404` or `409` |
+| `DELETE` of a missing resource, or one Kubernetes refuses | `204` | `404` or `403` |
+| Workflow `suspend`, `resume`, `stop`, `terminate`, `retry` on a missing workflow | `500` | `404` |
+| Workflow `resubmit` on a missing workflow | `200` with a `Status` body, nothing created | `404` |
+
+Error responses carry a JSON `detail` field, like the other `aeos-api` routes. Validation errors return `422` with the Kubernetes message. When the controller updates a workflow during `resume` or `retry`, `aeos-api` now reads it again and makes up to three attempts in total before returning `409`.
+
+With `AUTH_MODE` set to `sso` or `hybrid` and `IMPERSONATION_FALLBACK=true`, a `GET` or list that Kubernetes refuses for the signed-in user is now retried as the `aeos-api` service account, as that setting does on the other `aeos-api` read routes. In that setup a refused read returns the data instead of `403`. Writes and the workflow actions are never retried as the service account.
+
+The dashboard already treated the old responses as errors. One thing changes there: deleting a workflow template or an execution engine that someone else already deleted now shows an error instead of succeeding silently.
+
+**Migration:**
+- Scripts that checked the response body for `"kind": "Status"` should check the HTTP status instead.
+- Scripts that delete through this API and expect `204` for an object that is already gone should accept `404`.
+
+### Generic Resources API Limited to an Allowlist
+
+The generic resources API under `/v1/resources` now serves only the resources and verbs the dashboard uses. Any other combination of group, version, Kind and verb returns `403`.
+
+| Resource | Verbs |
+|----------|-------|
+| `argoproj.io/v1alpha1` `WorkflowTemplate` | `get`, `list`, `create`, `update`, `delete` |
+| `argoproj.io/v1alpha1` `Workflow` | `get`, `list`, `create` |
+| `aeos.pankajpatel-123.github.io/v1alpha1` `Agent`, `Team` | `get` |
+| `aeos.pankajpatel-123.github.io/v1prealpha1` `ExecutionEngine` | `get`, `list`, `delete` |
+| core `v1` `Service` | `list` |
+
+On the core path, `/v1/resources/api/{version}/{kind}`, the get, create, update and delete routes are removed and return `404` or `405`. Listing stays, for `Service` only. The dashboard, the AEOS CLIs and the SDK are not affected. The [Generic Resources API](/reference/aeos-apis#generic-resources-api) reference has the details.
+
+**Migration:**
+- Move scripts and integrations that call `/v1/resources` for anything else to the resource-specific `aeos-api` routes, such as `/v1/agents`, or to the Kubernetes API with credentials of their own.
+
+### Generic Log Routes Serve Only Workflow Pods
+
+The pod log routes, `GET /v1/resources/api/v1/namespaces/{namespace}/pods/{pod_name}/log` and its `/log/window` variant, now return `404` for pods without the `workflows.argoproj.io/workflow` label. The workflow node log routes only read pods of the workflow named in the path.
+
+Reading logs through the pod routes now needs `get` on `pods` as well as on `pods/log`, because `aeos-api` checks the pod's labels first. The AEOS chart already grants both to the `aeos-api` service account. With [user impersonation](/developer-guide/authentication#user-impersonation) enabled, signed-in users need both too. The built-in `view` role includes them.
+
+**Migration:**
+- Read the logs of other pods with `kubectl logs` or the Kubernetes API.
+- With impersonation enabled, add `get` on `pods` to user roles that only grant `pods/log`.
+
+### Generic Resource Writes Run as the Signed-In User
+
+With `AUTH_MODE` set to `sso` or `hybrid`, a signed-in user's write through the generic resources API now has to reach Kubernetes as that user. This covers creating, updating and deleting a `WorkflowTemplate`, creating a `Workflow`, and deleting an `ExecutionEngine`. When user impersonation is disabled, `aeos-api` refuses these writes with `403`. They are never retried as the service account, even with impersonation fallback enabled.
+
+Nothing changes in `open` mode, for requests authenticated with an API key, or for reads. The dashboard is not affected in practice: in `sso` mode it already needs impersonation to evaluate the user's permissions.
+
+**Migration:**
+- For automation, use an [API key](/developer-guide/authentication#api-key-authentication). API key requests run as the `aeos-api` service account.
+- To let signed-in users author and run workflows, enable [user impersonation](/developer-guide/authentication#user-impersonation). Users then need RBAC for everything they do, reads included:
+
+| To | Grant |
+|----|-------|
+| Open the dashboard | `list` on `agents`, `models`, `queries`, `teams` and `tools` in `aeos.pankajpatel-123.github.io` |
+| View templates and runs | `get`, `list`, `watch` on `workflowtemplates` and `workflows` in `argoproj.io` |
+| Read logs | `get`, `list` on `pods` and `get` on `pods/log` |
+| Create, update or delete templates | `create`, `update`, `delete` on `workflowtemplates` |
+| Run a workflow | `create` on `workflows` |
+| Delete an execution engine | `delete` on `executionengines` in `aeos.pankajpatel-123.github.io` |
+
+### Aggregated Apiserver Rejects Unsatisfiable resourceVersion
+
+In PostgreSQL mode the apiserver used to ignore `resourceVersion` on list and get requests and on watch-list requests, and it always served the current state, even when the requested version was newer than the store. It now follows kube-apiserver. A version the store has not reached gets `504 Timeout` with `Retry-After: 1`, or a single `ERROR` event with that status on a watch-list. A list with `resourceVersionMatch=Exact` below the current head gets `410 Gone`. A `resourceVersion` sent together with `continue` is a `400`.
+
+client-go informers and reflectors need no change. Custom clients that pass an explicit `resourceVersion` should retry on `504` and relist on `410`.
+
+## v0.1.70
+
+### Broker Purge Endpoints Removed
+
+The broker's purge-all `DELETE` endpoints are gone, together with the `aeos-api` proxies in front of them and the dashboard **Purge** buttons that called them. Each one wiped a whole data domain for every query, conversation and tenant sharing the broker, and the broker routes had no authentication in front of them. Deleting broker data now means naming what to delete.
+
+**Migration** — broker routes:
+
+| Removed | Replacement |
+|---------|-------------|
+| `DELETE /messages` | `DELETE /queries/{queryId}/messages`, or `DELETE /conversations/{conversationId}/queries/{queryId}/messages`, or `DELETE /conversations/{conversationId}` for a whole conversation |
+| `DELETE /events` | `DELETE /events/{queryId}` (keyed by Query UID) |
+| `DELETE /sessions` | `DELETE /sessions/queries/{queryId}` (keyed by Query name) |
+| `DELETE /stream` | None. Chunks are bounded by `limits.chunkMaxBytes` and `limits.chunkTtlSeconds` |
+| `DELETE /traces` | None. Spans are bounded by `limits.traceMaxBytes` |
+
+**Migration** — `aeos-api` routes:
+
+| Removed | Replacement |
+|---------|-------------|
+| `DELETE /v1/broker/messages` | `DELETE /v1/conversations` to clear memory, or `DELETE /v1/conversations/{conversationId}` and `DELETE /v1/conversations/{conversationId}/queries/{queryId}/messages` to scope it |
+| `DELETE /v1/broker/events`, `DELETE /v1/broker/sessions` | None. The scoped broker routes are not proxied; call the broker directly, or let the Query finalizer clean up |
+| `DELETE /v1/broker/chunks`, `DELETE /v1/broker/traces` | None, as above |
+
+`DELETE /conversations` on the broker and `DELETE /v1/conversations` on `aeos-api` are unchanged. They still clear the whole memory store, and back the dashboard's **Reset memory** action.
+
+If you were purging to clean up after deleted queries, you no longer have to: the controller's finalizer removes a Query's messages, operation events and sessions entry when the Query goes away. See [Query → Deletion and cleanup](/reference/resources/query#deletion-and-cleanup).
+
+## v0.1.67
+
+### Aggregated Apiserver Audit Logging On By Default
+
+This only affects deployments running the opt-in **PostgreSQL backend** (aggregated apiserver mode). CRD/etcd deployments are unchanged.
+
+AEOS's aggregated apiserver now emits its own Kubernetes audit log as JSON on stdout, enabled by default. After upgrading, expect **one `Metadata`-level record per AEOS API request, reads included** — the default policy excludes health, metrics and discovery traffic, but not resource reads. On a busy cluster this is a noticeable increase in pod log volume, and it lands in whatever log pipeline already collects the apiserver's stdout.
+
+**If that volume is a problem, pick one:**
+
+- Reads by the controller ServiceAccount are already dropped via `audit.excludeReadsByUsers` (defaults to `system:serviceaccount:aeos-system:aeos-controller`); add any other polling identities to that list.
+- `audit.level=None` keeps the backend wired but records nothing at the catch-all rule.
+- `audit.enabled=false` turns it off entirely.
+- `audit.policy` supplies a complete `audit.k8s.io/v1` policy and overrides both `audit.level` and the default exclusions.
+
+Note that `audit.level` values of `Request` or `RequestResponse` include request and response bodies, which for AEOS means Query `.spec.input` and model output reach your log pipeline. Treat that as a data classification decision.
+
+## v0.1.63
+
+### Query Type "messages" Removed
+
+The `type: "messages"` input mode has been removed from the Query CRD. Queries now only accept `type: "user"` with string input.
+
+**Migration:**
+- Use `conversationId` for multi-turn conversations instead of embedding full message history in the query
+- The memory service manages conversation history; the executor retrieves it via `conversationId`
+- During the deprecation period, a mutating webhook automatically converts `type: "messages"` queries to `type: "user"` with a warning
+
+## v0.1.56
+
+### OpenAI-Compatible Endpoints Removed
+
+The `/openai/v1/chat/completions` and `/openai/v1/models` endpoints have been removed from the aeos-api service. Use the Query API (`/v1/queries/`) instead.
+
+**Migration:**
+- Replace `POST /openai/v1/chat/completions` with `POST /v1/queries/` using `type: "user"` and string `input`
+- Replace `GET /openai/v1/models` with `GET /v1/agents/`, `GET /v1/models/`, etc.
+- For streaming, consume SSE from `/v1/broker/chunks?watch=true&query-id={name}` (streaming is enabled cluster-side via the event streaming ConfigMap; no per-query annotation is required)
+- OpenAI SDK wrappers (Python/JS) are no longer supported; use direct HTTP calls to the query API
+
+## v0.1.51
+
+### Round-Robin Strategy Deprecation
+
+The `round-robin` team strategy has been merged into `sequential` with a new `loops` field.
+
+- `strategy: sequential` (default): executes members once in order
+- `strategy: sequential` with `loops: true` and `maxTurns: N`: cycles through members repeatedly until maxTurns or terminate
+
+**Existing `round-robin` teams** are automatically migrated by the admission webhook:
+- `round-robin` with `maxTurns` becomes `sequential` + `loops: true` (maxTurns preserved)
+- `round-robin` without `maxTurns` becomes plain `sequential` (single pass)
+
+On create or update, you will see a deprecation warning.
+
+<Callout type="warning">
+`strategy: round-robin` will be removed in v1.0.0. Update your team manifests to use `sequential` with `loops: true`.
+</Callout>
+
+**Migration:**
+
+```bash
+# Trigger migration by annotating all teams
+kubectl annotate teams --all 'aeos.pankajpatel-123.github.io/migrate-round-robin-0.1.51=done' --overwrite
+
+# Verify migration
+kubectl get teams -o yaml | grep -A2 strategy
+```
+
+Update your manifests:
+
+```yaml
+# Before
+spec:
+  strategy: round-robin
+  maxTurns: 10
+
+# After
+spec:
+  strategy: sequential
+  loops: true
+  maxTurns: 10
+```
+
+For teams that previously used `round-robin` without `maxTurns` (relying on the terminate tool):
+
+```yaml
+# Before
+spec:
+  strategy: round-robin
+
+# After (single pass - terminates after one cycle)
+spec:
+  strategy: sequential
+
+# Or, to loop with a safety limit:
+spec:
+  strategy: sequential
+  loops: true
+  maxTurns: 20
+```
+
+### Graph Strategy Deprecation
+
+The `graph` team strategy is deprecated and has been merged into `sequential`.
+
+**Existing `graph` teams** are automatically migrated by the admission webhook to `strategy: sequential` with `loops: false`. Graph edges and `maxTurns` are discarded during migration.
+
+On create or update, you will see a deprecation warning.
+
+<Callout type="warning">
+The `graph` strategy value will be removed in v1.0.0. Update your team manifests to use `sequential`, or `selector` with `spec.graph` to keep edge constraints. A `selector` team also requires `spec.selector.agent` and `spec.maxTurns`.
+</Callout>
+
+**Migration:**
+
+```bash
+# Trigger migration by annotating all teams
+kubectl annotate teams --all 'aeos.pankajpatel-123.github.io/migrate-graph-0.1.51=done' --overwrite
+
+# Verify migration
+kubectl get teams -o yaml | grep -A2 strategy
+```
+
+Update your manifests:
+
+```yaml
+# Before
+spec:
+  strategy: graph
+  graph:
+    maxTurns: 10
+    edges:
+      - from: agent-a
+        to: agent-b
+
+# After
+spec:
+  strategy: sequential
+```
+
+<Callout type="info">
+Graph edges define execution order. After migration, agents run in the order listed in `spec.agents`. Review and reorder `spec.agents` if your graph had a specific execution path.
+</Callout>
+
+## v0.1.50
+
+### Broker Service Rename
+
+The `aeos-cluster-memory` Helm release has been renamed to `aeos-cluster-broker`.
+
+**If using the AEOS CLI:** Run `aeos install` - it handles uninstalling the old release automatically.
+
+**If using Helm directly:** You must uninstall the old release first, otherwise Helm cannot adopt the shared `aeos-config-streaming` ConfigMap:
+
+```
+Error: Unable to continue with install: ConfigMap "aeos-config-streaming" in namespace "default"
+exists and cannot be imported into the current release: invalid ownership metadata;
+annotation validation error: key "meta.helm.sh/release-name" must equal "aeos-broker":
+current value is "aeos-cluster-memory"
+```
+
+**Migration (Helm users only):**
+
+```bash
+helm uninstall aeos-cluster-memory
+```
+
+Then proceed with installing the new version. The `aeos-cluster-broker` release will be created.
+
+### Session ID and Conversation ID
+
+Prior to `v0.1.50`, `sessionId` was used for both query grouping (telemetry) and memory/conversation continuity. This caused issues when users wanted to group queries by workflow but not share conversation memory.
+
+From `v0.1.50`, these are separate concepts:
+
+- **`sessionId`**: Groups related queries for tracking and telemetry (e.g., workflow ID)
+- **`conversationId`**: Associates queries with a specific memory thread for context continuity
+
+The `conversationId` is generated server-side when a query uses memory. To continue a conversation, pass back the `conversationId` from a previous query response.
+
+This is a **breaking** change if you relied on `sessionId` for memory continuity. Queries with the same `sessionId` no longer automatically share conversation context.
+
+**Migration:**
+
+If you were using `sessionId` to maintain conversation context across queries:
+
+1. On the first query, note the `conversationId` from the response
+2. Pass `conversationId` on subsequent queries to continue the conversation
+
+```yaml
+# Query with memory - conversationId generated server-side
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+spec:
+  input: "What did we discuss?"
+  target:
+    type: agent
+    name: my-agent
+  memory:
+    name: aeos-broker
+  sessionId: "workflow-123"        # For telemetry grouping
+  conversationId: "conv-456-789"   # For memory continuity (from previous response)
+```
+
+See [#550](https://github.com/mckinsey/agents-at-scale-ark/issues/550) and [#596](https://github.com/pankajpatel-123/agentic-engineering-os/pull/596) for details.
+
+### MCP Server Path Configuration
+
+Prior to `v0.1.50`, the AEOS controller automatically appended `/mcp` or `/sse` to MCP server addresses based on the transport type. This prevented users from connecting to MCP servers with custom endpoint paths.
+
+From version `v0.1.50`, MCP server addresses are used exactly as specified. You must include the full path in your MCPServer configuration.
+
+This is a **breaking** change for existing MCPServer resources that rely on automatic path appending.
+
+**Symptoms after upgrade:**
+- MCPServer shows `Available=False`
+- Event: `Warning ClientCreationFailed Failed to create MCP client`
+- Condition reason: `ClientCreationFailed`
+
+**Migration:**
+
+Update your MCPServer resources to include the endpoint path:
+
+```yaml
+# Before (path auto-appended)
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: my-mcp-server
+        port: http
+  transport: http
+
+# After (explicit path required)
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: my-mcp-server
+        port: http
+        path: /mcp   # Add this for HTTP transport
+  transport: http
+```
+
+For direct value addresses:
+
+```yaml
+# Before
+address:
+  value: "http://my-server:8080"
+
+# After
+address:
+  value: "http://my-server:8080/mcp"
+```
+
+Use `path: /sse` for SSE transport.
+
+### Model Provider Field
+
+Prior to `v0.1.50`, the `spec.type` field on Models specified the AI provider (openai, azure, bedrock).
+
+From `v0.1.50`, provider and type are separate fields:
+- `spec.provider`: The model provider (`openai`, `azure`, or `bedrock`)
+- `spec.type`: The model type (`completions` for a OpenAI V1 Chat Completions API compliant model)
+
+**New models** should use the new format:
+
+```yaml
+spec:
+  provider: openai
+  type: completions  # optional, defaults to completions
+```
+
+**Existing models** using the old format (such as `spec.type: openai`) will show as unavailable with a clear error message:
+
+```
+provider is required - update model to migrate 'openai' from spec.type to spec.provider
+```
+
+On create or update, models are automatically migrated to the new format by the admission webhook.
+
+<Callout type="warning">
+The automatic migration will be removed in v1.0.0. Update your manifests to the new format before upgrading to v1.0.0.
+</Callout>
+
+To migrate existing models:
+
+```bash
+# View current models - PROVIDER column may be empty for old format, and models
+# which have not been migated will have the 'type' set to openai/azure/etc.
+kubectl get models
+
+# e.g:
+# NAME         TYPE          PROVIDER   MODEL   AVAILABLE   AGE
+# my-model     openai                   gpt-4   False       2d16h
+
+# Trigger migration by annotating all models
+kubectl annotate models --all 'aeos.pankajpatel-123.github.io/migrate-provider-0.1.50=done' --overwrite
+
+# Verify migration - PROVIDER column now populated and TYPE set correctly.
+kubectl get models
+
+# e.g:
+# NAME         TYPE          PROVIDER   MODEL   AVAILABLE   AGE
+# my-model     completions   openai     gpt-4   True        2d16h
+```
+
+This is a **breaking** change for existing models that have not been updated. They will remain unavailable until migrated.
+
+### Query Single Target
+
+Prior to `v0.1.50`, Query resources supported multiple targets via `spec.targets[]`:
+
+```yaml
+# Old format (no longer supported)
+spec:
+  input: "What is 2+2?"
+  targets:
+    - type: agent
+      name: math-agent
+    - type: agent
+      name: backup-agent
+```
+
+From `v0.1.50`, Query resources support a single target via `spec.target`:
+
+```yaml
+# New format
+spec:
+  input: "What is 2+2?"
+  target:
+    type: agent
+    name: math-agent
+```
+
+This is a **breaking** change. Existing Query manifests using `spec.targets[]` must be updated to use `spec.target`.
+
+API clients that create Queries (scripts, SDK calls, direct Kubernetes API calls) must also send `spec.target`. The API server prunes the unknown `targets` field, so these requests are rejected with `target or selector must be specified`.
+
+To query multiple targets, create one Query per target and check the results individually.
+
+### Query Response Field Change
+
+Prior to `v0.1.50`, Query results used a plural `responses` field:
+
+```yaml
+status:
+  responses:
+    - content: "The answer is 4"
+      role: assistant
+```
+
+From `v0.1.50`, Query results use a singular `response` field to match the single target change:
+
+```yaml
+status:
+  response:
+    content: "The answer is 4"
+    role: assistant
+```
+
+This is a **breaking** change for integrations that read Query status.
+
+**Migration:**
+
+Update your code/scripts that read Query results:
+
+```python
+# Before v0.1.50
+result = query.status.responses[0].content
+
+# After v0.1.50
+result = query.status.response.content
+```
+
+```bash
+# Before v0.1.50
+kubectl get query my-query -o jsonpath='{.status.responses[0].content}'
+
+# After v0.1.50
+kubectl get query my-query -o jsonpath='{.status.response.content}'
+```
+
+### Agent Tool Type Deprecation
+
+Prior to `v0.1.50`, agents referenced Tool resources using `type: custom`:
+
+```yaml
+# Old format (deprecated)
+spec:
+  tools:
+    - type: custom
+      name: get-coordinates    # References an HTTP Tool
+    - type: custom
+      name: github-read-file   # References an MCP Tool
+```
+
+From `v0.1.50`, agents should use explicit tool types that match the Tool resource type:
+
+```yaml
+# New format
+spec:
+  tools:
+    - type: http
+      name: get-coordinates    # HTTP tool
+    - type: mcp
+      name: github-read-file   # MCP tool
+    - type: agent
+      name: sub-agent-tool     # Agent tool
+    - type: team
+      name: research-team      # Team tool
+    - type: builtin
+      name: noop               # Builtin tool
+```
+
+This is a **non-breaking** change. `type: custom` continues to work but shows a deprecation warning. The controller now validates that the declared type matches the Tool CRD type (except for `custom` which bypasses validation for backwards compatibility).
+
+<Callout type="warning">
+`type: custom` will be removed in v1.0.0. Update your agent manifests to use explicit tool types.
+</Callout>
+
+To find agents using deprecated `type: custom`:
+
+```bash
+# List agents with 'type: custom' tools
+kubectl get agents -A -o json | jq -r '.items[] | select(.spec.tools[]?.type == "custom") | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+**Migration:**
+
+To determine the correct type for each tool, check the Tool resource:
+
+```bash
+# Check a tool's type
+kubectl get tool <tool-name> -o jsonpath='{.spec.type}'
+```
+
+Most `type: custom` tools are MCP tools and should be updated to `type: mcp`. Update your agent manifests accordingly:
+
+```yaml
+# Before
+tools:
+  - type: custom
+    name: github-read-file
+
+# After
+tools:
+  - type: mcp
+    name: github-read-file
+```
+
+## v0.1.34
+
+### Agent Model References
+
+Prior to `v0.1.34` if an `Agent` had no `modelRef` specified, then the model named `default` was assumed.
+
+This led to some challenges:
+
+- When viewing agent details (e.g. with `kubectl get agents`), the agent model was not shown, which could make it unclear that the model was in-fact implied to be `default`
+- It was impossible to differentiate between an agent that was using the `default` model, and an agent that has no model set (for example, A2A agents have no model)
+- A bug was present that meant that A2A agents would show as `Available=False` if there was no `default` model or if the `default` model was not healthy
+
+From version `v0.1.34`, if an `Agent` has no `modelRef` specified:
+
+- On admission or update, if the agent is not an A2A agent (i.e. it does not have the `aeos.pankajpatel-123.github.io/a2a-server-name` annotation set) and if no `modelRef` is specified, then `modelRef` is set to `default`
+- A2A agents' availability is no longer incorrectly associated with the `default` model
+
+This is a **non-breaking** change when you create or update your resources (applying agents via `yaml` or APIs and so on). It is a **breaking** change for _existing_ agents that have no `modelRef` that are running in your cluster. Until the agent is reconciled, it will not have its model set to `default`.
+
+To migrate existing agents, simply update them. The controller will reconcile the agent and set the correct model. You can annotate agents to trigger an update:
+
+```bash
+# Show agents. We have one with a model, one without, and one a2a agent.
+kubectl get agents
+
+# e.g:
+# NAME              MODEL              AVAILABLE   AGE
+# code-reviewer     claude-4-opus      True        2d16h
+# team-leader                          True        2d16h
+# a2a-agent                            True        2d16h
+
+# Update each agent by adding an annotation. Agents without a model will have it
+# set to 'default'. Use '--all-namespaces' if you want to update the entire
+# cluster.
+kubectl annotate agents --all 'aeos.pankajpatel-123.github.io/migrate-0.1.34=done' --overwrite
+
+# Show agents - the default model is now set for non-a2a agents.
+kubectl get agents
+
+# e.g:
+# NAME              MODEL              AVAILABLE   AGE
+# code-reviewer     claude-4-opus      True        2d16h
+# team-leader       default            True        2d16h
+# a2a-agent                            True        2d16h
+```

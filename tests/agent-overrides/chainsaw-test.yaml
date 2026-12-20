@@ -1,0 +1,198 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: agent-overrides
+spec:
+  description: Test agent spec overrides for model and MCPServer headers using label selectors
+  timeouts:
+    exec: 300s
+  steps:
+  - name: deploy-mock-llm-and-setup
+    try:
+    - script:
+        timeout: 180s
+        content: |
+          bash ../shared/install-mock-llm.sh
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+    - apply:
+        file: manifests/a01-secret-overrides.yaml
+    - apply:
+        file: manifests/a02-configmap-overrides.yaml
+
+  - name: wait-for-model-and-mcpserver
+    try:
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Model
+        name: test-model-overrides
+        timeout: 3m
+        for:
+          condition:
+            name: ModelAvailable
+            value: 'True' 
+    - assert:
+        timeout: 2m
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: MCPServer
+          metadata:
+            name: mock-llm-mcp
+          status:
+            (toolCount > `0`): true
+
+  - name: wait-for-tools-discovery
+    try:
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Tool
+          metadata:
+            name: mock-llm-mcp-echo-headers
+
+  - name: create-agent-and-query
+    try:
+    - apply:
+        file: manifests/a04-agent.yaml
+    - apply:
+        file: manifests/a05-query.yaml
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Agent
+          metadata:
+            name: overrides-test-agent
+
+  - name: wait-for-query-completion
+    try:
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: overrides-test-query
+        timeout: 60s
+        for:
+          jsonPath:
+            path: '{.status.response.content}'
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: overrides-test-query
+
+  - name: validate-model-headers-in-response
+    try:
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: overrides-test-query
+          status:
+            (response.target.name): 'overrides-test-agent'
+    - script:
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+        content: |
+          RESPONSE=$(kubectl -n $NAMESPACE get query overrides-test-query -o jsonpath='{.status.response.content}')
+
+          echo "=== Query Response Content ==="
+          echo "$RESPONSE"
+          echo "=========================="
+
+          if echo "$RESPONSE" | grep -qi "x-agent-override-model-static"; then
+            echo "✓ Response contains x-agent-override-model-static header"
+          else
+            echo "✗ Response missing x-agent-override-model-static header"
+            exit 1
+          fi
+
+          if echo "$RESPONSE" | grep -qi "agent-model-override-secret-value"; then
+            echo "✓ Response contains x-agent-override-model-secret header value"
+          else
+            echo "✗ Response missing x-agent-override-model-secret header value"
+            exit 1
+          fi
+
+          if echo "$RESPONSE" | grep -qi "agent-model-override-configmap"; then
+            echo "✓ Response contains x-agent-override-model-configmap header value"
+          else
+            echo "✗ Response missing x-agent-override-model-configmap header value"
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ All agent model override headers verified in response"
+
+  - name: validate-mcp-headers-via-tool
+    try:
+    - apply:
+        file: manifests/a06-query-tool.yaml
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: overrides-test-query-tool
+        timeout: 60s
+        for:
+          jsonPath:
+            path: '{.status.response.content}'
+    - script:
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+        content: |
+          RESPONSE=$(kubectl -n $NAMESPACE get query overrides-test-query-tool -o jsonpath='{.status.response.content}')
+
+          echo "=== Query Tool Response Content ==="
+          echo "$RESPONSE"
+          echo "=========================="
+
+          if echo "$RESPONSE" | grep -qi "x-agent-override-mcp-static"; then
+            echo "✓ Tool response contains x-agent-override-mcp-static header"
+          else
+            echo "✗ Tool response missing x-agent-override-mcp-static header"
+            exit 1
+          fi
+
+          if echo "$RESPONSE" | grep -qi "agent-mcp-override-secret-value"; then
+            echo "✓ Tool response contains x-agent-override-mcp-secret header value"
+          else
+            echo "✗ Tool response missing x-agent-override-mcp-secret header value"
+            exit 1
+          fi
+
+          if echo "$RESPONSE" | grep -qi "agent-mcp-override-configmap"; then
+            echo "✓ Tool response contains x-agent-override-mcp-configmap header value"
+          else
+            echo "✗ Tool response missing x-agent-override-mcp-configmap header value"
+            exit 1
+          fi
+
+          # The mock echoes the whole last message, so the tool result the model was
+          # sent is visible here. Nothing else in the suite would notice if the
+          # untrusted-output fence silently stopped being applied in a cluster.
+          if echo "$RESPONSE" | grep -q "aeos-untrusted-tool-output"; then
+            echo "✓ MCP tool result reached the model fenced as untrusted data"
+          else
+            echo "✗ MCP tool result reached the model unfenced"
+            exit 1
+          fi
+
+          echo ""
+          echo "✅ All agent MCP override headers verified via tool"
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: overrides-test-query-tool
+
+    cleanup:
+    - script:
+        content: |
+          helm uninstall mock-llm --namespace $NAMESPACE --wait --timeout=180s || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)

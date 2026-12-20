@@ -1,0 +1,326 @@
+---
+title: Overrides
+description: Override headers for models and MCP servers in agents and queries
+---
+
+# Overrides
+
+Overrides allow you to dynamically inject or modify headers when agents or queries interact with models and MCP servers. This is useful for passing user-specific context, authentication tokens, or other runtime information.
+
+## Overview
+
+The overrides feature enables you to:
+
+- Add custom headers to model API requests
+- Add custom headers to MCP server requests
+- Target specific models or MCP servers using label selectors
+- Pass sensitive information from secrets or config maps
+- Configure different headers per agent or query
+
+Overrides are defined in the `spec.overrides` field of Agent and Query resources and share the same schema.
+
+## Structure
+
+Each override consists of:
+
+- **headers**: Array of headers to add or override
+- **resourceType**: Type of resource to target (`model` or `mcpserver`)
+- **labelSelector**: Optional selector to target specific resources by labels
+
+```yaml
+spec:
+  overrides:
+    - headers:
+        - name: X-User-ID
+          value:
+            value: "user123"
+        - name: Authorization
+          value:
+            valueFrom:
+              secretKeyRef:
+                name: user-token
+                key: token
+      resourceType: model
+      labelSelector:
+        matchLabels:
+          provider: openai
+```
+
+## Header Values
+
+Headers support two value sources:
+
+### Direct Values
+
+Provide the value directly in the configuration:
+
+```yaml
+headers:
+  - name: X-Custom-Header
+    value:
+      value: "my-value"
+```
+
+### Referenced Values
+
+Reference values from secrets or config maps:
+
+```yaml
+headers:
+  - name: Authorization
+    value:
+      valueFrom:
+        secretKeyRef:
+          name: api-credentials
+          key: token
+```
+
+```yaml
+headers:
+  - name: X-Config-Value
+    value:
+      valueFrom:
+        configMapKeyRef:
+          name: app-config
+          key: value
+```
+
+## Resource Types
+
+### Model Overrides
+
+Override headers for model API requests:
+
+```yaml
+overrides:
+  - headers:
+      - name: X-Request-ID
+        value:
+          value: "req-12345"
+    resourceType: model
+```
+
+### MCP Server Overrides
+
+Override headers for MCP server requests. Without a `labelSelector`, the override applies to every MCP server the agent calls. To target one server, see [Select an MCP Server by Name](#select-an-mcp-server-by-name):
+
+```yaml
+overrides:
+  - headers:
+      - name: X-User-Context
+        value:
+          value: "engineering-team"
+    resourceType: mcpserver
+```
+
+An MCP server override replaces the header of the same name in the server's `spec.headers`. A Query override replaces the same header set on the Agent. See [Header precedence](/reference/resources/mcpserver#header-precedence).
+
+### Duplicate Header Names
+
+Header names are case-insensitive, so `X-Token` and `x-token` are the same header. The webhook and `aeos-api` reject an Agent that repeats a header name in:
+
+- `model` overrides without a `labelSelector`, checked as one list
+- `mcpserver` overrides that reach the same server: the overrides that select it with `aeos.pankajpatel-123.github.io/name`, together with the overrides without a `labelSelector`
+- `mcpserver` overrides with any other `labelSelector`, checked as one list per selector
+
+The same name on two different servers is allowed. Query overrides are not checked.
+
+### Override Order
+
+When two `mcpserver` overrides send the same header to one server, the later override in `spec.overrides` wins. The checks above allow this only when one of the overrides uses a `labelSelector` other than `aeos.pankajpatel-123.github.io/name`.
+
+Saving an agent from the dashboard rewrites its `mcpserver` overrides in this order: the override without a `labelSelector`, then one override per server sorted by server name, then the overrides with any other `labelSelector`. If a selector override and a per-server override set the same header, a save from the dashboard can change which value the server gets. To keep the order, edit the Agent YAML instead.
+
+## Label Selectors
+
+Use label selectors to target specific models or MCP servers:
+
+### Match Labels
+
+Target resources with specific labels:
+
+```yaml
+overrides:
+  - headers:
+      - name: X-Team
+        value:
+          value: "data-science"
+    resourceType: model
+    labelSelector:
+      matchLabels:
+        provider: anthropic
+        tier: production
+```
+
+### Select an MCP Server by Name
+
+Every MCPServer carries the label `aeos.pankajpatel-123.github.io/name` set to its name. AEOS sets it on every create and update, so it cannot be set to another server's name. Use it to send headers to a single server:
+
+```yaml
+overrides:
+  - headers:
+      - name: Authorization
+        value:
+          valueFrom:
+            secretKeyRef:
+              name: github-token
+              key: token
+    resourceType: mcpserver
+    labelSelector:
+      matchLabels:
+        aeos.pankajpatel-123.github.io/name: github
+```
+
+The **MCP header overrides** panel on the dashboard agent pages saves this selector for a row on one server, and the panel in agent chats sends it with the chat's queries. A header that references a [personal Secret](/user-guide/secrets#personal-secrets) is accepted only in a Query `mcpserver` override whose selector is exactly this one: `matchLabels` with `aeos.pankajpatel-123.github.io/name` and nothing else. The header goes to whatever the selected MCPServer points at when the query runs, so anyone who can change that server's `address` receives it.
+
+MCPServers created before the upgrade get the label the next time they are updated; the controller does not update them by itself. A server whose name is longer than 63 characters gets no name label and cannot be selected this way. See [Upgrading](/reference/upgrading#mcpservers-get-a-name-label).
+
+### Match Expressions
+
+Use more complex matching logic:
+
+```yaml
+overrides:
+  - headers:
+      - name: X-Environment
+        value:
+          value: "production"
+    resourceType: model
+    labelSelector:
+      matchExpressions:
+        - key: provider
+          operator: In
+          values:
+            - openai
+            - anthropic
+        - key: tier
+          operator: NotIn
+          values:
+            - development
+```
+
+## Examples
+
+### Agent with User Context
+
+Pass user-specific context to models:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: personalized-agent
+spec:
+  prompt: "You are a helpful assistant."
+  overrides:
+    - headers:
+        - name: X-User-ID
+          value:
+            valueFrom:
+              secretKeyRef:
+                name: user-session
+                key: user-id
+        - name: X-Session-ID
+          value:
+            value: "session-abc123"
+      resourceType: model
+```
+
+### Query with Authentication
+
+Add authentication headers for specific models:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: authenticated-query
+spec:
+  input: "Analyze this data"
+  target:
+    type: agent
+    name: data-analyst
+  overrides:
+    - headers:
+        - name: Authorization
+          value:
+            valueFrom:
+              secretKeyRef:
+                name: api-token
+                key: token
+      resourceType: model
+      labelSelector:
+        matchLabels:
+          provider: openai
+```
+
+### Multiple Overrides
+
+Apply different headers to models and MCP servers:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: multi-override-agent
+spec:
+  prompt: "You are a helpful assistant."
+  overrides:
+    - headers:
+        - name: X-Model-Context
+          value:
+            value: "production"
+      resourceType: model
+    - headers:
+        - name: X-MCP-Context
+          value:
+            value: "engineering"
+      resourceType: mcpserver
+      labelSelector:
+        matchLabels:
+          team: engineering
+```
+
+### Conditional Targeting
+
+Apply headers only to specific resources:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: conditional-query
+spec:
+  input: "What's the weather?"
+  target:
+    type: agent
+    name: weather-agent
+  overrides:
+    - headers:
+        - name: X-Priority
+          value:
+            value: "high"
+      resourceType: model
+      labelSelector:
+        matchExpressions:
+          - key: tier
+            operator: In
+            values:
+              - premium
+              - enterprise
+```
+
+## Best Practices
+
+1. **Use Secrets for Sensitive Data**: Always store API keys, tokens, and credentials in Kubernetes secrets
+2. **Label Your Resources**: Add labels to models and MCP servers for flexible targeting
+3. **Be Specific with Selectors**: Use label selectors to avoid unintended header application
+4. **Document Header Usage**: Comment your override configurations to explain their purpose
+5. **Test Overrides**: Verify that headers are correctly applied using query logs or debugging
+
+## Related Resources
+
+- [Agents](/user-guide/agents) - Learn about configuring agents
+- [Queries](/user-guide/queries) - Learn about creating queries
+- [Models](/user-guide/models) - Learn about model configuration
+- [Tools](/user-guide/tools) - Learn about MCP servers and tools

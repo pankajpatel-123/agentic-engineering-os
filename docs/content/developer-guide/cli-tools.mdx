@@ -1,0 +1,390 @@
+---
+title: CLI Tools
+description: Command-line interfaces for interacting with AEOS agents, teams, and resources
+---
+
+# CLI Tools
+
+AEOS provides two command-line tools for different use cases.
+
+## Overview
+
+### [faeos](#faeos) - Fast Agentic Runtime Kit
+The primary tool for querying agents and teams, plus CRUD operations on AEOS resources.
+
+### [aeos](#aeos-cli) - AEOS Management Interface
+Interactive dashboard and system status monitoring tool.
+
+## faeos
+
+`faeos` is the primary CLI tool for querying agents and teams, plus managing AEOS resources.
+
+### Installation
+
+#### From GitHub Release (Recommended)
+```bash
+# Download latest release for your platform
+# Linux/macOS
+curl -L "https://github.com/pankajpatel-123/agentic-engineering-os/releases/latest/download/faeos_$(uname)_$(uname -m | sed 's/aarch64/arm64/').tar.gz" | tar xz
+sudo mv faeos /usr/local/bin/
+
+# Windows: Download faeos_Windows_x86_64.zip from releases page
+
+# Verify installation
+faeos --help
+```
+
+#### From Source
+```bash
+# Clone and build from repository
+git clone https://github.com/pankajpatel-123/agentic-engineering-os.git
+cd agentic-engineering-os
+make faeos-install
+
+# Verify installation
+faeos --help
+```
+
+### Querying Agents and Teams
+
+#### Agent Queries
+```bash
+# Basic agent query
+faeos agent weather "What's the weather today?"
+
+# Math calculations
+faeos agent math "What is 15 * 23?"
+
+# Location queries (uses get-coordinates tool)
+faeos agent location "Where is Paris?"
+
+# Query with file input
+faeos agent weather -f input.txt "Analyze this weather data"
+
+# Query with session and conversation management (requires memory service)
+faeos agent weather "What's the weather in NYC?" --session-id weather-session --conversation-id weather-conv
+faeos agent weather "How about tomorrow?" --session-id weather-session --conversation-id weather-conv
+```
+
+#### Team Queries
+```bash
+# Basic team query
+faeos team team-seq "Process this request"
+
+# Query team with multiple agents
+faeos team team-seq "Calculate 2+2 and explain the result"
+```
+
+#### Query Management
+```bash
+# List all queries
+faeos query
+
+# Trigger existing query
+faeos query weather-query
+
+# Trigger with new input
+faeos query weather-query "What's the weather in London?"
+```
+
+### Resource Management
+
+#### Listing Resources
+```bash
+# List all agents
+faeos get agent
+
+# List all teams
+faeos get team
+
+# List all models
+faeos get model
+
+# List all tools
+faeos get tool
+
+# Get specific resource details
+faeos get agent weather
+```
+
+#### Creating Resources
+```bash
+# Create agent from file
+faeos create agent my-agent -f samples/agents/math.yaml
+
+# Create agent with prompt
+faeos create agent my-math --prompt "You're an agent helping with calculations" --model default
+
+# Create agent with tools
+faeos create agent my-location --prompt "Help with location queries" --tools get-coordinates
+```
+
+#### Updating Resources
+```bash
+# Update agent from file
+faeos update agent math -f updated-agent.yaml
+
+# Update agent prompt
+faeos update agent math --prompt "You're an advanced mathematical assistant"
+```
+
+#### Deleting Resources
+```bash
+# Delete specific agent
+faeos delete agent math
+
+# Delete team
+faeos delete team team-seq
+```
+
+### Output Options
+```bash
+# JSON output
+faeos agent math "What is 5 + 3?" --json
+
+# Verbose logging (shows token usage)
+faeos agent math "What is 5 + 3?" --verbose
+
+# Silent mode (suppress event logging)
+faeos agent math "What is 5 + 3?" --silent
+```
+
+### Server Mode
+faeos can also run as an HTTP server providing REST API endpoints:
+
+```bash
+# Start server on default port 8080
+faeos server
+
+# Start server on custom port
+faeos server --port 9090
+```
+
+### Shell Completion
+```bash
+# Install completion for zsh
+faeos completion zsh > ~/.faeos-completion
+echo "source ~/.faeos-completion" >> ~/.zshrc
+source ~/.zshrc
+
+# Install completion for bash
+faeos completion bash > /etc/bash_completion.d/faeos
+```
+
+## aeos CLI
+
+`aeos` provides an interactive dashboard and system monitoring capabilities.
+
+### Installation
+
+```bash
+# Build and install from repository root
+make aeos-cli-install
+
+# Verify installation
+aeos --help
+```
+
+### Interactive Menu
+
+Launch the interactive menu interface:
+
+```bash
+aeos
+```
+
+### System Status
+
+Check the status of AEOS services and components:
+
+```bash
+# Check overall system status
+aeos status
+```
+
+### aeos mcp auth
+
+Drive interactive OAuth flows for MCP servers whose `status.authorization.state` is `Required`. The CLI port-forwards to aeos-api, asks it to start the flow, opens the IdP authorize URL in the user's browser, and polls until the IdP redirects back to aeos-api with the authorization code. aeos-api performs the token exchange and writes the result to the Kubernetes Secret named in `spec.authorization.tokenSecretRef`.
+
+The CLI never reads or writes Secrets directly — every Kubernetes resource operation goes through aeos-api endpoints. The only `kubectl` shell-out is `port-forward` against the aeos-api Service, the same as every other `aeos` command.
+
+#### Login
+
+```bash
+aeos mcp auth login <server-name>
+```
+
+| Flag | Description |
+|------|-------------|
+| `--namespace`, `-n` | MCPServer namespace. Defaults to the active kubeconfig context's namespace, then `default`. |
+| `--force` | Bypass the preflight refusal when already `Authorized` and force fresh client registration. |
+| `--no-open` | Print the authorization URL but do not invoke the system browser. |
+| `--timeout <duration>` | Maximum time to wait for the user to complete the flow. Go-duration string (e.g. `60s`, `5m`, `1h`). Default `5m`. |
+| `--scope <scope>` | Space- or comma-separated list of OAuth scopes to request. |
+
+Successful exit prints `authorized (token expires at <RFC 3339>)`. Failure exits non-zero with a single `mcp auth failed: <reason>` line — the IdP's OAuth `error` is surfaced verbatim.
+
+#### Logout
+
+```bash
+aeos mcp auth logout <server-name>
+```
+
+| Flag | Description |
+|------|-------------|
+| `--namespace`, `-n` | MCPServer namespace. Same fallback as login. |
+| `--keep-client` | Preserve the cached `client_id` / `client_secret` so the next login skips DCR. |
+| `--delete-secret` | Delete the referenced Secret entirely instead of clearing keys. Mutually exclusive with `--keep-client`. |
+
+The default behaviour clears `access_token`, `refresh_token`, `expires_at`, `client_id`, and `client_secret`. Logout is idempotent — calling it against a server with no Secret returns `logout: nothing to clear` and exits zero. A missing MCPServer exits non-zero with `MCPServer not found`.
+
+For operator-side configuration (the callback URL, RBAC, port-forward recipe), see [MCP OAuth Callback](/operations-guide/mcp-oauth-callback).
+
+## Common Use Cases
+
+### Development Workflow
+```bash
+# Create and test an agent
+faeos create agent test-math --prompt "You are a helpful math assistant"
+faeos agent test-math "What is 2 + 2?"
+
+# Update and retest
+faeos update agent test-math --prompt "You are an advanced mathematical assistant"
+faeos agent test-math "Calculate the square root of 16"
+
+# Clean up
+faeos delete agent test-math
+```
+
+### Production Monitoring
+```bash
+# Check system health
+aeos status
+
+# Monitor specific resources
+faeos get agent
+faeos get team
+
+# Query agents with structured output
+faeos agent weather "What's the weather?" --json
+```
+
+## k9s
+
+k9s is a terminal-based UI for Kubernetes that lets you interactively manage and work with your cluster. It provides a visual interface to navigate, inspect, and modify Kubernetes resources including AEOS resources such as agents, teams, models, and queries without memorizing complex kubectl commands.
+
+### Installation
+
+k9s can be installed separately and launched from your terminal. First, ensure your development environment is running:
+
+```bash
+# start development environment
+devspace dev
+# launch k9s
+k9s
+```
+
+### Useful Commands
+
+| Command | Description |
+|---------|-------------|
+| `?` | Show help and all available commands |
+| `:crds` | Show all custom resource definitions (CRDs) including agents, models, teams |
+| `:agents` | Show all agents in the cluster |
+| `:models` | Show all models in the cluster |
+| `:teams` | Show all teams in the cluster |
+| `:pods` | Show all pods |
+| `:svc` | Show all services |
+| `:deploy` | Show all deployments |
+| `d` | Describe the selected resource |
+| `Shift+J` | Jump to owner (eg Agent → MCP Server) |
+| `Shift+A` | Sort resources by age |
+| `e` | Edit the selected resource |
+| `Ctrl+D` | Delete the selected resource |
+| `l` | View logs for the selected pod |
+| `s` | Shell into the selected pod |
+| `/` | Filter resources by name |
+| `Escape` | Go back to previous view |
+
+Navigate to any resource type by typing `:` followed by the resource name. Use the arrow keys to select resources and the commands above to interact with them.
+
+## kubectl
+
+`kubectl` is the command-line tool for interacting with Kubernetes clusters. It's essential for managing AEOS resources and troubleshooting applications.
+
+### Installation
+
+```bash
+# macOS
+brew install kubectl
+
+# Linux
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+chmod +x kubectl
+sudo mv kubectl /usr/local/bin/
+
+# Windows
+choco install kubernetes-cli
+```
+
+### Basic Commands
+
+#### View AEOS Resources
+
+```bash
+# List all pods in the default namespace
+kubectl get pods
+
+# List all AEOS custom resources
+kubectl get queries,agents,teams,models
+
+# Get detailed information about a specific query
+kubectl describe query my-query
+```
+
+#### Logs and Debugging
+
+```bash
+# View logs from a pod
+kubectl logs pod-name
+
+# Follow logs in real-time
+kubectl logs -f pod-name
+
+# Execute commands in a running container
+kubectl exec -it pod-name -- /bin/bash
+```
+
+#### Managing Resources
+
+```bash
+# Apply an AEOS configuration
+kubectl apply -f my-query.yaml
+
+# Delete a resource
+kubectl delete query my-query
+
+# Edit a resource in-place
+kubectl edit query my-query
+```
+
+### Working with Namespaces
+
+```bash
+# List all namespaces
+kubectl get namespaces
+
+# Switch context to a specific namespace
+kubectl config set-context --current --namespace=my-namespace
+```
+
+### Useful Aliases
+
+Add these to your shell configuration:
+
+```bash
+alias k=kubectl
+alias kgp='kubectl get pods'
+alias kgs='kubectl get svc'
+alias kgn='kubectl get nodes'
+```

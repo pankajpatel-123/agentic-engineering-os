@@ -1,0 +1,12 @@
+name: aeos-api
+description: API to interface with AEOS resources
+supports:
+  - dev
+  - install
+  - uninstall
+  - build-test
+commands:
+  install:
+    - make aeos-api-install
+  dev:
+    - make aeos-api-dev

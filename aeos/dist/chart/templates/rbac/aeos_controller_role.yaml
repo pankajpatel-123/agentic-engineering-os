@@ -1,0 +1,135 @@
+{{- if .Values.rbac.enable }}
+{{- if not .Values.controllerManager.watchNamespaces }}{{ fail "controllerManager.watchNamespaces must contain at least one namespace" }}{{ end }}
+{{- if ne (len .Values.controllerManager.watchNamespaces) (len (uniq .Values.controllerManager.watchNamespaces)) }}{{ fail "duplicate namespace" }}{{ end }}
+{{- range $ns := .Values.controllerManager.watchNamespaces }}
+{{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}{{ fail "invalid namespace in controllerManager.watchNamespaces" }}{{ end }}
+{{- end }}
+{{- range .Values.controllerManager.watchNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "chart.labels" $ | nindent 4 }}
+  name: aeos-controller-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+  - update
+{{- if $.Values.rbac.watchSecrets }}
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  {{- if $.Values.rbac.allowSecretWrites }}
+  - create
+  - update
+  {{- end }}
+{{- end }}
+{{- if $.Values.rbac.impersonation.enabled }}
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - impersonate
+  {{- with $.Values.rbac.impersonation.allowedServiceAccounts }}
+  resourceNames:
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers
+  - a2atasks
+  - executionengines
+  - mcpservers
+  - memories
+  - models
+  - queries
+  - teams
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers/finalizers
+  - a2atasks/finalizers
+  - agents/finalizers
+  - executionengines/finalizers
+  - mcpservers/finalizers
+  - memories/finalizers
+  - models/finalizers
+  - queries/finalizers
+  - teams/finalizers
+  - tools/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers/status
+  - a2atasks/status
+  - agents/status
+  - executionengines/status
+  - mcpservers/status
+  - memories/status
+  - models/status
+  - queries/status
+  - teams/status
+  - tools/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - agents
+  - tools
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- end }}
+{{- end }}

@@ -1,0 +1,81 @@
+# Service account configuration
+serviceAccount:
+  # Create a service account
+  create: true
+  # Name of the service account
+  # Default is 'aeos-tenant' - use this consistent name across all tenant namespaces
+  name: aeos-tenant
+  # Annotations to add to the service account
+  annotations: {}
+
+# RBAC configuration
+rbac:
+  manageInfrastructure: false
+  readableSecrets: []
+  # Create RBAC resources (Role and RoleBinding) in the tenant namespace
+  create: true
+
+  # Additional subjects for the RoleBinding (optional)
+  # These subjects will also be granted the tenant role permissions
+  additionalSubjects: []
+  # Example:
+  # - kind: User
+  #   name: jane.doe@example.com
+  # - kind: Group
+  #   name: developers
+
+# Note on Controller Impersonation:
+# The Aeos controller can impersonate the service account created above when
+# rbac.impersonation.enabled=true (default) in the aeos-controller chart.
+# Using consistent names like 'aeos-tenant' across namespaces simplifies management.
+
+# Resource quota configuration (optional)
+resourceQuota:
+  enabled: false
+  limits:
+    cpu: "10"
+    memory: "20Gi"
+    persistentvolumeclaims: "10"
+    pods: "50"
+    services: "10"
+
+# Network policy configuration (optional)
+networkPolicy:
+  enabled: false
+  # Allow traffic from these namespaces
+  allowNamespaces: []
+  # Example:
+  # - aeos-system
+  # - monitoring
+
+# AI Gateway token refresh
+# Creates a CronJob that keeps the AIGW API key up to date using SA credentials.
+# SA credentials rotate every 90 days; the CronJob detects this and updates both secrets.
+aigwTokenRefresh:
+  enabled: false
+  clientId: ""
+  clientSecret: ""
+  instanceId: ""
+  aigwSecret: aigw-secret
+  saCredentialsSecret: aigw-sa-credentials
+  schedule: "0 2 * * *"
+  saEndpoint: "https://service-account.prod.ai-gateway.quantumblack.com/api/service-account-credentials"
+  image: alpine/kubectl:1.33.4
+
+# Builtin tools configuration
+builtinTools:
+  create: true
+  terminate:
+    name: terminate
+  noop:
+    name: noop
+
+# Default Memory / broker requirement
+memory:
+  # Refuse `helm install` (never `helm upgrade`) when no broker Service is
+  # found in the release namespace. A tenant without a broker loses
+  # conversation history: https://github.com/mckinsey/agents-at-scale-ark/issues/2642
+  requireBroker: true
+  # Name of the aeos-broker Service to look for. Override when aeos-broker is
+  # installed under a non-standard Helm release name.
+  brokerService: aeos-broker

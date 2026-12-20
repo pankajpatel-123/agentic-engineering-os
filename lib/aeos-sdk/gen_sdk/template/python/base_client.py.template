@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""
+Generated AEOS Kubernetes Client Classes
+
+This module provides typed client classes for interacting with AEOS custom resources.
+Auto-generated from OpenAPI schema - do not edit manually.
+"""
+
+import os
+import functools
+import logging
+import asyncio
+from dataclasses import dataclass
+from typing import List, Optional, Dict, Any, TypeVar, Generic, Type
+from kubernetes import client, config
+from aeos_sdk.k8s import get_context, create_sync_api_client, release_api_client
+import yaml
+import json
+
+T = TypeVar('T')
+
+
+@dataclass
+class ListResult(Generic[T]):
+    """Result of a paginated list call.
+
+    ``continue_token`` is the opaque Kubernetes continuation token for the next
+    page, or ``None`` when the current page is the last one. ``remaining_item_count``
+    is Kubernetes' best-effort estimate of items left after this page and may be
+    ``None`` when the API server does not provide it.
+    """
+
+    items: List[T]
+    continue_token: Optional[str] = None
+    remaining_item_count: Optional[int] = None
+
+# Configure logger
+logger = logging.getLogger(__name__)
+
+def async_compat(async_method):
+    """Decorator that makes async methods work in both sync and async contexts"""
+    @functools.wraps(async_method)
+    def wrapper(*args, **kwargs):
+        try:
+            # Check if we're in an async context
+            loop = asyncio.get_running_loop()
+            # Return the coroutine for the caller to await
+            return async_method(*args, **kwargs)
+        except RuntimeError:
+            # No event loop, run it synchronously
+            return asyncio.run(async_method(*args, **kwargs))
+    return wrapper
+
+@functools.lru_cache(maxsize=1)
+def init_k8s():
+    # Initialize Kubernetes client
+    try:
+        config.load_incluster_config()
+        logger.info("Loaded in-cluster Kubernetes configuration")
+    except (config.ConfigException, Exception) as e:
+        logger.warning(f"Failed to load in-cluster config: {e}. Falling back to kubeconfig")
+        try:
+            config.load_kube_config()
+            logger.info("Loaded Kubernetes configuration from kubeconfig")
+        except (config.ConfigException, Exception) as e:
+            logger.error(f"Failed to load Kubernetes configuration: {e}")
+            raise
+
+class AEOSResourceClient(Generic[T]):
+    """Generic client for AEOS custom resources
+
+    Error Handling Contract:
+        All CRUD methods propagate kubernetes.client.rest.ApiException unchanged,
+        preserving the status code and exception type. This allows SDK consumers
+        to programmatically distinguish between error conditions:
+        - 404: Resource not found
+        - 403: RBAC/permission denied
+        - 409: Resource conflict (already exists)
+        - 422: Validation error
+        - 5xx: Cluster/server errors
+
+        SDK consumers should catch ApiException and inspect the .status attribute
+        to implement error-specific handling (retries, fallbacks, user messaging).
+        See issue #2373 for rationale.
+    """
+
+    def __init__(
+        self,
+        api_version: str,
+        kind: str,
+        plural: str,
+        model_class: Type[T],
+        namespace: str = "default",
+        default_headers: Optional[Dict[str, str]] = None,
+        user_agent: Optional[str] = None
+    ):
+        self.api_version = api_version
+        self.kind = kind
+        self.plural = plural
+        self.model_class = model_class
+        self.namespace = namespace
+        self.group, self.version = api_version.split('/')
+
+        init_k8s()
+
+        self.user_agent = user_agent
+        self.default_headers = default_headers
+        self.api_client = self._configured_api_client()
+        self.custom_api = client.CustomObjectsApi(self.api_client)
+
+    def _configured_api_client(self) -> client.ApiClient:
+        api_client = create_sync_api_client()
+        if self.user_agent:
+            api_client.user_agent = self.user_agent
+        if self.default_headers:
+            for header_name, header_value in self.default_headers.items():
+                api_client.set_default_header(header_name, header_value)
+        return api_client
+    
+    def create(self, resource: T, namespace: Optional[str] = None) -> T:
+        """Create a new resource
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 409: Resource already exists
+                - 403: Permission denied (RBAC)
+                - 422: Validation error
+        """
+        ns = namespace or self.namespace
+
+        # Convert the typed model to dict
+        body = self._model_to_dict(resource)
+
+        # Ensure required fields are set
+        body['apiVersion'] = self.api_version
+        body['kind'] = self.kind
+
+        result = self.custom_api.create_namespaced_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=ns,
+            plural=self.plural,
+            body=body
+        )
+        return self._dict_to_model(result)
+    
+    def get(self, name: str, namespace: Optional[str] = None) -> T:
+        """Get a resource by name
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 404: Resource not found
+                - 403: Permission denied (RBAC)
+        """
+        ns = namespace or self.namespace
+
+        # Create fresh client for GET to avoid caching stale data
+        fresh_api_client = self._configured_api_client()
+        fresh_custom_api = client.CustomObjectsApi(fresh_api_client)
+
+        try:
+            result = fresh_custom_api.get_namespaced_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=ns,
+                plural=self.plural,
+                name=name
+            )
+            return self._dict_to_model(result)
+        finally:
+            release_api_client(fresh_api_client)
+    
+    def list(self, namespace: Optional[str] = None, label_selector: Optional[str] = None) -> List[T]:
+        """List all resources
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 403: Permission denied (RBAC)
+                - 404: Namespace not found
+        """
+        ns = namespace or self.namespace
+
+        kwargs = {}
+        if label_selector:
+            kwargs['label_selector'] = label_selector
+
+        # Create fresh client for LIST to avoid caching stale data
+        fresh_api_client = self._configured_api_client()
+        fresh_custom_api = client.CustomObjectsApi(fresh_api_client)
+
+        try:
+            result = fresh_custom_api.list_namespaced_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=ns,
+                plural=self.plural,
+                **kwargs
+            )
+
+            items = result.get('items', [])
+            return [self._dict_to_model(item) for item in items]
+        finally:
+            release_api_client(fresh_api_client)
+
+    def list_page(
+        self,
+        namespace: Optional[str] = None,
+        label_selector: Optional[str] = None,
+        limit: Optional[int] = None,
+        continue_token: Optional[str] = None,
+    ) -> ListResult[T]:
+        """List a single page of resources using Kubernetes server-side pagination.
+
+        Unlike :meth:`list`, this passes ``limit`` and ``continue`` to the API
+        server so the client never materializes the entire collection. The
+        returned :class:`ListResult` carries the continuation token for the next
+        page (``None`` on the last page).
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 403: Permission denied (RBAC)
+                - 404: Namespace not found
+        """
+        ns = namespace or self.namespace
+
+        kwargs = {}
+        if label_selector:
+            kwargs['label_selector'] = label_selector
+        if limit is not None:
+            kwargs['limit'] = limit
+        if continue_token is not None:
+            kwargs['_continue'] = continue_token
+
+        # Create fresh client for LIST to avoid caching stale data
+        fresh_api_client = self._configured_api_client()
+        fresh_custom_api = client.CustomObjectsApi(fresh_api_client)
+
+        try:
+            result = fresh_custom_api.list_namespaced_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=ns,
+                plural=self.plural,
+                **kwargs
+            )
+
+            metadata = result.get('metadata', {})
+            items = result.get('items', [])
+            return ListResult(
+                items=[self._dict_to_model(item) for item in items],
+                continue_token=metadata.get('continue') or None,
+                remaining_item_count=metadata.get('remainingItemCount'),
+            )
+        finally:
+            release_api_client(fresh_api_client)
+
+    def update(self, resource: T, namespace: Optional[str] = None) -> T:
+        """Update an existing resource
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 404: Resource not found
+                - 403: Permission denied (RBAC)
+                - 409: Resource conflict (concurrent modification)
+                - 422: Validation error
+        """
+        ns = namespace or self.namespace
+        
+        # Convert the typed model to dict
+        body = self._model_to_dict(resource)
+        
+        # Ensure required fields are set
+        body['apiVersion'] = self.api_version
+        body['kind'] = self.kind
+        
+        # Extract name from metadata
+        name = body.get('metadata', {}).get('name')
+        if not name:
+            raise ValueError("Resource must have metadata.name for update")
+        
+        result = self.custom_api.replace_namespaced_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=ns,
+            plural=self.plural,
+            name=name,
+            body=body
+        )
+        return self._dict_to_model(result)
+    
+    def patch(self, name: str, patch_data: Dict[str, Any], namespace: Optional[str] = None) -> T:
+        """Patch a resource
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 404: Resource not found
+                - 403: Permission denied (RBAC)
+                - 422: Validation error
+        """
+        ns = namespace or self.namespace
+
+        result = self.custom_api.patch_namespaced_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=ns,
+            plural=self.plural,
+            name=name,
+            body=patch_data
+        )
+        return self._dict_to_model(result)
+    
+    def delete(self, name: str, namespace: Optional[str] = None) -> None:
+        """Delete a resource
+
+        Raises:
+            kubernetes.client.rest.ApiException: On Kubernetes API errors.
+                Common status codes:
+                - 404: Resource not found
+                - 403: Permission denied (RBAC)
+        """
+        ns = namespace or self.namespace
+
+        self.custom_api.delete_namespaced_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=ns,
+            plural=self.plural,
+            name=name
+        )
+    
+    def _model_to_dict(self, model: T) -> Dict[str, Any]:
+        """Convert a typed model to a dictionary"""
+        if hasattr(model, 'model_dump'):
+            # Pydantic v2
+            return model.model_dump(by_alias=True, exclude_unset=True)
+        elif hasattr(model, 'dict'):
+            # Pydantic v1
+            return model.dict(by_alias=True, exclude_unset=True)
+        else:
+            raise ValueError(f"Cannot convert {type(model)} to dict")
+    
+    def _dict_to_model(self, data: Dict[str, Any]) -> T:
+        """Convert a dictionary to a typed model"""
+        return self.model_class(**data)
+    
+    # Async versions of all public methods
+    @async_compat
+    async def a_create(self, resource: T, namespace: Optional[str] = None) -> T:
+        """Async version of create - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.create, resource, namespace)
+    
+    @async_compat
+    async def a_get(self, name: str, namespace: Optional[str] = None) -> T:
+        """Async version of get - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.get, name, namespace)
+    
+    @async_compat
+    async def a_list(self, namespace: Optional[str] = None, label_selector: Optional[str] = None) -> List[T]:
+        """Async version of list - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.list, namespace, label_selector)
+
+    @async_compat
+    async def a_list_page(
+        self,
+        namespace: Optional[str] = None,
+        label_selector: Optional[str] = None,
+        limit: Optional[int] = None,
+        continue_token: Optional[str] = None,
+    ) -> ListResult[T]:
+        """Async version of list_page - works in both sync and async contexts"""
+        return await asyncio.to_thread(
+            self.list_page, namespace, label_selector, limit, continue_token
+        )
+    
+    @async_compat
+    async def a_update(self, resource: T, namespace: Optional[str] = None) -> T:
+        """Async version of update - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.update, resource, namespace)
+    
+    @async_compat
+    async def a_patch(self, name: str, patch_data: Dict[str, Any], namespace: Optional[str] = None) -> T:
+        """Async version of patch - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.patch, name, patch_data, namespace)
+    
+    @async_compat
+    async def a_delete(self, name: str, namespace: Optional[str] = None) -> None:
+        """Async version of delete - works in both sync and async contexts"""
+        return await asyncio.to_thread(self.delete, name, namespace)
+
+
+class _AEOSClient:
+    """Base AEOS client class"""
+
+    def __init__(self, namespace: Optional[str] = None, default_headers: Optional[Dict[str, str]] = None, user_agent: Optional[str] = None):
+        if namespace is None:
+            namespace = get_context()["namespace"]
+        self.namespace = namespace
+        self.default_headers = default_headers
+        self.user_agent = user_agent

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: aeos-storage-dev
+description: Storage backend for AEOS development
+type: application
+version: 0.1.0
+appVersion: "16"

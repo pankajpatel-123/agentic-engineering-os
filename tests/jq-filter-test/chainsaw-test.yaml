@@ -1,0 +1,183 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: jq-filter-test
+spec:
+  description: Test jq filtering functionality in agent tools
+  steps:
+  - name: setup-mock-llm
+    try:
+    - script:
+        timeout: 180s
+        content: |
+          bash ../shared/install-mock-llm.sh
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+
+  - name: wait-for-model-ready
+    try:
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Model
+        name: test-model-mock
+        timeout: 90s
+        for:
+          condition:
+            name: ModelAvailable
+            value: 'True'
+
+  - name: setup-mock-server
+    try:
+    - apply:
+        file: manifests/a00-mock-server.yaml
+    - wait:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: mock-httpbin
+        timeout: 2m
+        for:
+          condition:
+            name: Available
+            value: 'True'
+
+  - name: setup-agents
+    try:
+    - script:
+        content: |
+          MOCK_URL="http://mock-httpbin.$NAMESPACE.svc.cluster.local"
+          kubectl run test-mock-ready --image=curlimages/curl --rm -i --restart=Never -n $NAMESPACE -- \
+            curl -f -s --retry 5 --retry-connrefused --retry-delay 1 "${MOCK_URL}/json"
+        timeout: 30s
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+    - script:
+        content: |
+          MOCK_URL="http://mock-httpbin.$NAMESPACE.svc.cluster.local"
+          kubectl apply -f - -n $NAMESPACE <<EOF
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Tool
+          metadata:
+            name: test-json-api
+          spec:
+            type: http
+            description: "Test API tool that returns structured JSON data"
+            inputSchema:
+              type: object
+              properties:
+                query:
+                  type: string
+                  description: Query parameter (unused for this test)
+              required: []
+            http:
+              url: $MOCK_URL/json
+              method: GET
+          EOF
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+    - apply:
+        file: manifests/a03-agent-filtered.yaml
+    - apply:
+        file: manifests/a03-agent-unfiltered.yaml
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Tool
+          metadata:
+            name: test-json-api
+          status:
+            state: Ready
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Agent
+          metadata:
+            name: test-agent-jq-filtered
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Agent
+          metadata:
+            name: test-agent-unfiltered
+
+  - name: run-queries
+    try:
+    - apply:
+        file: manifests/a04-query-filtered.yaml
+    - apply:
+        file: manifests/a05-query-unfiltered.yaml
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-jq-filtered
+        timeout: 60s
+        for:
+          condition:
+            name: Completed
+            value: 'True'
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-unfiltered
+        timeout: 60s
+        for:
+          condition:
+            name: Completed
+            value: 'True'
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-jq-filtered
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-unfiltered
+
+  - name: validate-responses
+    try:
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-jq-filtered
+          status:
+            (response != null): true
+            (response.target.name): 'test-agent-jq-filtered'
+            (contains(response.content, 'Sample Slide Show')): true
+            (contains(response.content, 'slideshow')): false
+            (contains(response.content, 'author')): false
+            (contains(response.content, 'slides')): false
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-unfiltered
+          status:
+            (response != null): true
+            (contains(response.content, 'slideshow')): true
+            (contains(response.content, 'author')): true
+            (contains(response.content, 'slides')): true
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-jq-filtered
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-unfiltered
+
+    cleanup:
+    - script:
+        content: |
+          helm uninstall mock-llm --namespace $NAMESPACE --wait --timeout=180s || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)

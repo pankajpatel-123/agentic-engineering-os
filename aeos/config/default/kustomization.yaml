@@ -1,0 +1,46 @@
+# Minimal kustomization for kubebuilder helm chart generation
+# This file is required for 'make chart' to work properly
+
+namespace: aeos-system
+
+resources:
+- ../crd
+- ../rbac
+- ../manager
+- ../webhook
+- ../certmanager
+
+# Patches required for proper metrics and webhook functionality
+patches:
+- path: manager_metrics_patch.yaml
+  target:
+    kind: Deployment
+- path: manager_webhook_patch.yaml
+  target:
+    kind: Deployment
+- path: cert_metrics_manager_patch.yaml
+  target:
+    kind: Deployment
+- path: webhook_service_patch.yaml
+  target:
+    kind: Service
+    name: webhook-service
+
+replacements:
+- source:
+    kind: Deployment
+    name: aeos-controller
+    fieldPath: metadata.namespace
+  targets:
+  - select:
+      kind: MutatingWebhookConfiguration
+    fieldPaths:
+    - webhooks.*.namespaceSelector.matchLabels.kubernetes\.io/metadata\.name
+    options:
+      create: true
+  - select:
+      kind: ValidatingWebhookConfiguration
+    fieldPaths:
+    - webhooks.*.namespaceSelector.matchLabels.kubernetes\.io/metadata\.name
+    options:
+      create: true

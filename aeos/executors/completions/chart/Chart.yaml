@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aeos-completions
+description: Completions execution engine for AEOS queries
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  aeos.pankajpatel-123.github.io/service: completions
+  aeos.pankajpatel-123.github.io/resources: service,deployment

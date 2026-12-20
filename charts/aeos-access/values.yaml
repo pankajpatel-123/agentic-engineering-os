@@ -1,0 +1,3 @@
+deployer: false
+controllerSecretAccess: none
+marketplaceReaders: []

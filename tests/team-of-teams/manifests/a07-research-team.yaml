@@ -1,0 +1,11 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: research-team
+spec:
+  strategy: sequential
+  members:
+    - type: agent
+      name: researcher
+    - type: agent
+      name: analyst

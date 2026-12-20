@@ -1,0 +1,12 @@
+{
+  "aeos/dist/chart-apiserver": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-controller:0.3.0-rc",
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-controller-migrate:0.3.0-rc"
+  ],
+  "services/argo-workflows/chart": [
+    "docker.io/alpine/k8s:1.28.13@sha256:e5c0b053fed7165b5439f7bf8af79ed796f6880478453b2dd940a681937ef4c1",
+    "quay.io/argoproj/argocli:v4.1.5@sha256:e0824b55297b8d7a92351a634ff399d01349e41dc16007abdea0cc00dba7dce8",
+    "quay.io/argoproj/workflow-controller:v4.1.5@sha256:328307c9436f40883b2e9ada14ca4082f062159818a1ca9a4e88577d5dbba257",
+    "quay.io/argoproj/argo-workflows-crdinstaller:v4.1.5@sha256:93534a0d0ba3ebd2965af08733852659130a3146a65a9746cbbf72250a92c9c9"
+  ]
+}

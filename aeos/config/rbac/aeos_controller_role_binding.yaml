@@ -1,0 +1,44 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: aeos-system
+  labels:
+    app.kubernetes.io/name: aeos
+    app.kubernetes.io/managed-by: kustomize
+  name: aeos-controller-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aeos-controller-role
+subjects:
+- kind: ServiceAccount
+  name: aeos-controller
+  namespace: aeos-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aeos-controller-cluster-role
+rules:
+- apiGroups: ["aeos.pankajpatel-123.github.io"]
+  resources: ["aeosconfigs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["authorization.k8s.io"]
+  resources: ["subjectaccessreviews"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: aeos
+    app.kubernetes.io/managed-by: kustomize
+  name: aeos-controller-cluster-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aeos-controller-cluster-role
+subjects:
+- kind: ServiceAccount
+  name: aeos-controller
+  namespace: aeos-system

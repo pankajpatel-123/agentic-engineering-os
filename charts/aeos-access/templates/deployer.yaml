@@ -1,0 +1,41 @@
+{{- if .Values.deployer }}
+{{- if or (hasPrefix "kube-" .Release.Namespace) (has .Release.Namespace (list "default" "aeos-system" "aeos-relay" "aeos-qa")) }}
+{{- fail "Choose a dedicated workload namespace" }}
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: aeos-deployer
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: aeos
+    app.kubernetes.io/component: deployer-rbac
+rules:
+- apiGroups: [""]
+  resources: ["services", "serviceaccounts", "persistentvolumeclaims"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list", "create", "update", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "statefulsets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["replicasets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["aeos.pankajpatel-123.github.io"]
+  resources: ["agents", "mcpservers", "memories", "models", "queries", "teams", "tools", "a2aservers", "executionengines"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["autoscaling"]
+  resources: ["horizontalpodautoscalers"]
+  verbs: ["get", "list"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch"]
+{{- end }}

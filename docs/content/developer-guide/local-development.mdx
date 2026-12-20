@@ -1,0 +1,176 @@
+---
+title: "Local Development"
+description: "Local development with DevSpace for AEOS services"
+---
+
+import { Callout } from 'nextra/components'
+
+## Local development with DevSpace
+
+Develop and live-reload AEOS services directly in your Kubernetes cluster using DevSpace.
+
+## Prerequisites
+- A running Kubernetes cluster (e.g., minikube)
+- kubectl, uv and DevSpace installed
+- Docker running locally with BuildKit enabled
+
+## One-time setup
+```bash
+# Install DevSpace
+brew install devspace uv
+```
+
+You can either start the entire project by doing
+```bash
+devspace dev
+```
+
+Each service contains their own devspace config. If you wish to start individual services and wish to use localhost gateway routes, you must first start it
+
+```bash
+devspace dev --dependency localhost-gateway
+```
+
+then start your desired service by running
+```bash
+devspace dev --dependency aeos-api
+## or from the subdirectory itself
+cd services/aeos-api
+devspace dev
+```
+
+cert-manager or gateway-api are installed by default to disable them use env vars `ENABLE_CERT_MANAGER` and `ENABLE_GATEWAY_API_CRDS`
+
+```bash
+ENABLE_CERT_MANAGER=false devspace dev
+```
+
+Argo Workflows is opt-in. To enable it, set `ENABLE_ARGO`:
+
+```bash
+ENABLE_ARGO=true devspace dev
+```
+
+## SSO Mode
+
+SSO is opt-in. `ENABLE_SSO=true` deploys a local [Dex](https://dexidp.io) provider with two hardcoded users, puts aeos-api and the dashboard in `AUTH_MODE=sso`, and turns on Kubernetes impersonation so RBAC applies to the logged-in user instead of the aeos-api service account.
+
+One-time setup — the issuer hostname must resolve on your machine:
+
+```bash
+echo "127.0.0.1  dex.default.svc.cluster.local" | sudo tee -a /etc/hosts
+```
+
+```bash
+ENABLE_SSO=true devspace dev
+```
+
+Log in at `http://dashboard.default.127.0.0.1.nip.io:8080`. Both users share the password `aeosdev123`:
+
+| User | Access to namespace `default` |
+|------|-------------------------------|
+| `admin@aeos.local` | Full access to AEOS resources, plus secrets, configmaps, pods and events |
+| `viewer@aeos.local` | Read-only on AEOS resources |
+
+The dashboard hides the write controls for the viewer. It reads the effective permissions from `/v1/context`, which runs a `SelfSubjectRulesReview` as the impersonated user.
+
+Dex holds no session of its own, so signing out and back in prompts for credentials again. That is how you switch between the two users.
+
+<Callout type="info">
+Dex answers at the same URL for the browser and for the pods, because the dashboard performs the code-for-token exchange server-side and aeos-api fetches the JWKS. `dex.default.svc.cluster.local` resolves in-cluster through CoreDNS and, on your machine, through the `/etc/hosts` entry plus the port-forward DevSpace starts. A `127.0.0.1.nip.io` host cannot serve both: nip.io resolves to `127.0.0.1`, which inside a pod is the pod itself.
+</Callout>
+
+Configuration lives in `charts/aeos-dex-dev` and in the `sso` profiles of the aeos-api and aeos-dashboard DevSpace configs. Restart the Dex port-forward with `devspace run sso-forward`.
+
+## Storage Backend Selection
+
+The aeos-controller supports two storage backends: etcd (default) and PostgreSQL. Use the `STORAGE_BACKEND` environment variable to select:
+
+```bash
+# etcd (default) - uses Kubernetes CRDs
+devspace dev
+
+# PostgreSQL - deploys a postgres pod with embedded apiserver
+STORAGE_BACKEND=postgresql devspace dev
+```
+
+When using `postgresql`, the controller runs an embedded API server instead of using CRDs.
+
+<Callout type="warning">
+Switching between storage backends is destructive. Resources created with etcd (CRDs) are not visible in PostgreSQL and vice versa. Switching to `postgresql` makes the DevSpace pipeline delete every AEOS CRD and clear its finalizers, so all existing AEOS resources are lost. `aeos install` leaves the CRDs in place; DevSpace does not. Switching back to `etcd` runs no cleanup at all: the `aeos.pankajpatel-123.github.io` APIServices stay registered and keep shadowing the reinstalled CRDs until you remove them. Export first: see [Migrating between storage backends](/operations-guide/postgres-storage-backend#migrating-between-storage-backends).
+</Callout>
+
+- aeos-api and aeos-dashboard deploy to namespace: default
+- aeos-controller, aeos-completions, and localhost-gateway deploy to namespace: aeos-system
+
+## Completions Engine in Dev Mode
+
+The completions engine runs as a standalone pod. This allows independent code sync and restart — changing engine code only restarts the engine, not the controller.
+
+DevSpace deploys the engine using the chart at `executors/completions/chart/`. The controller connects via `--completions-addr=http://aeos-completions.aeos-system`.
+
+```bash
+# Both controller and completions engine start with devspace dev
+devspace dev --dependency aeos-controller
+```
+
+## Check deployment status
+```bash
+devspace list deployments --namespace default
+devspace list deployments --namespace aeos-system
+```
+
+## Open the dashboard
+
+You can find a link to the dashboard by getting the current available endpoints
+
+```bash
+devspace run routes
+```
+
+- Or you can port-forward the dashboard yourself:
+```bash
+kubectl port-forward -n default svc/aeos-dashboard 3000:3000
+# Then open http://localhost:3000
+```
+
+## Live reload behavior
+- `aeos-dashboard`: hot reloads on save
+- `aeos-api`: hot reloads on save
+- `aeos-controller`: restarts container on save
+
+## When you change CRDs
+
+Regenerate the manifests from the kubebuilder annotations:
+
+```bash
+cd aeos/
+make manifests
+kubectl apply -f config/crd/bases/aeos.pankajpatel-123.github.io_queries.yaml
+```
+
+Regenerate the AEOS SDK with the updated resource types based on the CRDS:
+
+```bash
+make aeos-sdk-build
+```
+
+This will:
+- Convert CRDs to OpenAPI spec
+- Generate Python client from OpenAPI
+- Apply overlay files for custom functionality
+- Build the Python wheel
+
+More details on how the AEOS SDK is generated and used is at the [AEOS SDK Developer Guide](/developer-guide/aeos-sdk).
+
+## Build/deploy production images
+```bash
+devspace deploy
+```
+
+This builds all images, deploys to the cluster, and streams service logs. Press `Ctrl+C` to stop log streaming.
+
+## Clean up
+```bash
+devspace purge
+```

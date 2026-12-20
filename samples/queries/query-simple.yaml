@@ -1,0 +1,10 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: query-simple
+spec:
+  input: "What is the capital of France"
+  target:
+    type: agent
+    name: sample-agent
+

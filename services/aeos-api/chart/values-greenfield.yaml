@@ -1,0 +1,3 @@
+serviceAccount:
+  allowSecretManagement: false
+  allowConfigMapWrites: false

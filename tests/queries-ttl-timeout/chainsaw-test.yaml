@@ -1,0 +1,66 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: test-query-ttl-timeout
+spec:
+  steps:
+  - name: setup-mock-llm
+    try:
+    - script:
+        timeout: 180s
+        content: |
+          bash ../shared/install-mock-llm.sh
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+
+  - name: wait-for-model-ready
+    try:
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Model
+        name: test-model-mock
+        timeout: 90s
+        for:
+          condition:
+            name: ModelAvailable
+            value: 'True'
+
+  - name: run-query
+    try:
+    - apply:
+        file: manifests/a03-agent.yaml
+    - apply:
+        file: manifests/a04-query.yaml
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-math-timeout
+        timeout: 2m
+        for:
+          condition:
+            name: Completed
+            value: 'True'
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Query
+          metadata:
+            name: test-query-math-timeout
+          status:
+            phase: error
+            (contains(response.content, 'timed out')): true
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: Query
+        name: test-query-math-timeout
+
+    cleanup:
+    - script:
+        content: |
+          helm uninstall mock-llm --namespace $NAMESPACE --wait --timeout=180s || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)

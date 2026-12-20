@@ -1,0 +1,155 @@
+/* Copyright 2025. McKinsey & Company */
+
+package registry
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/registry/rest"
+	"k8s.io/apiserver/pkg/util/dryrun"
+
+	aeosv1alpha1 "github.com/pankajpatel-123/agentic-engineering-os/aeos/api/v1alpha1"
+	"github.com/pankajpatel-123/agentic-engineering-os/aeos/internal/apiserver/metrics"
+	"github.com/pankajpatel-123/agentic-engineering-os/aeos/internal/storage"
+)
+
+type StatusStorage struct {
+	backend   storage.Backend
+	converter storage.TypeConverter
+	config    ResourceConfig
+}
+
+var (
+	_ rest.Storage = &StatusStorage{}
+	_ rest.Getter  = &StatusStorage{}
+	_ rest.Updater = &StatusStorage{}
+	_ rest.Scoper  = &StatusStorage{}
+)
+
+func NewStatusStorage(backend storage.Backend, converter storage.TypeConverter, config ResourceConfig) *StatusStorage {
+	return &StatusStorage{
+		backend:   backend,
+		converter: converter,
+		config:    config,
+	}
+}
+
+func (s *StatusStorage) New() runtime.Object {
+	return s.config.NewFunc()
+}
+
+func (s *StatusStorage) Destroy() {}
+
+func (s *StatusStorage) NamespaceScoped() bool {
+	return !s.config.ClusterScoped
+}
+
+func (s *StatusStorage) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
+	return getResource(ctx, s.backend, s.config, name, options, "get_status")
+}
+
+func (s *StatusStorage) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
+	start := time.Now()
+	namespace := s.config.namespace(ctx)
+
+	sctx, cancel := s.config.storageContext(ctx)
+	defer cancel()
+	existing, err := s.backend.Get(sctx, s.config.Kind, namespace, name)
+	if err != nil {
+		metrics.RecordStorageOperation("update_status", s.config.Kind, "not_found")
+		return nil, false, apierrors.NewNotFound(schema.GroupResource{Group: aeosv1alpha1.GroupVersion.Group, Resource: s.config.Resource}, name)
+	}
+
+	for attempt := 0; ; attempt++ {
+		if err := s.applyStatusUpdate(ctx, objInfo, existing, name); err != nil {
+			return nil, false, err
+		}
+
+		if options != nil && dryrun.IsDryRun(options.DryRun) {
+			metrics.RecordStorageOperation("update_status", s.config.Kind, "dry_run")
+			metrics.RecordStorageLatency("update_status", s.config.Kind, start)
+			return existing, false, nil
+		}
+
+		err = s.backend.UpdateStatus(sctx, s.config.Kind, namespace, name, existing)
+		if err == nil {
+			break
+		}
+		if retriesExhausted(sctx, err) {
+			return nil, false, handleUpdateError(terminalUpdateError(err, attempt), s.config, "update_status", name, start)
+		}
+		metrics.RecordStorageOperation("update_status", s.config.Kind, "conflict_retry")
+		if !waitBeforeRetry(sctx, attempt) {
+			return nil, false, handleUpdateError(storage.ErrConflict, s.config, "update_status", name, start)
+		}
+		if existing, err = refreshForUpdate(sctx, s.backend, s.config, namespace, name, "update_status"); err != nil {
+			return nil, false, err
+		}
+	}
+
+	metrics.RecordStorageOperation("update_status", s.config.Kind, "success")
+	metrics.RecordStorageLatency("update_status", s.config.Kind, start)
+	result, err := s.Get(ctx, name, &metav1.GetOptions{})
+	return result, false, err
+}
+
+func checkStatusResourceVersion(existing, updated runtime.Object, resource, name string) error {
+	existingAccessor, err := meta.Accessor(existing)
+	if err != nil {
+		return fmt.Errorf("failed to access object metadata: %w", err)
+	}
+	updatedAccessor, err := meta.Accessor(updated)
+	if err != nil {
+		return fmt.Errorf("failed to access object metadata: %w", err)
+	}
+	rv := updatedAccessor.GetResourceVersion()
+	if rv == "" || rv == existingAccessor.GetResourceVersion() {
+		return nil
+	}
+	gr := schema.GroupResource{Group: aeosv1alpha1.GroupVersion.Group, Resource: resource}
+	return apierrors.NewConflict(gr, name, fmt.Errorf("the object has been modified; please apply your changes to the latest version and try again"))
+}
+
+func copyStatusOnly(dst, src runtime.Object) error {
+	srcData, err := json.Marshal(src)
+	if err != nil {
+		return fmt.Errorf("failed to marshal source: %w", err)
+	}
+	dstData, err := json.Marshal(dst)
+	if err != nil {
+		return fmt.Errorf("failed to marshal destination: %w", err)
+	}
+
+	var srcMap map[string]json.RawMessage
+	var dstMap map[string]json.RawMessage
+	if err := json.Unmarshal(srcData, &srcMap); err != nil {
+		return fmt.Errorf("failed to parse source: %w", err)
+	}
+	if err := json.Unmarshal(dstData, &dstMap); err != nil {
+		return fmt.Errorf("failed to parse destination: %w", err)
+	}
+
+	if status, ok := srcMap["status"]; ok {
+		dstMap["status"] = status
+	}
+
+	merged, err := json.Marshal(dstMap)
+	if err != nil {
+		return fmt.Errorf("failed to marshal merged: %w", err)
+	}
+	target := reflect.ValueOf(dst)
+	if target.Kind() != reflect.Pointer || target.IsNil() {
+		return fmt.Errorf("destination must be a non-nil pointer, got %T", dst)
+	}
+	target.Elem().Set(reflect.Zero(target.Elem().Type()))
+	return json.Unmarshal(merged, dst)
+}

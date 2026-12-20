@@ -1,0 +1,217 @@
+# DevSpace configuration for aeos-broker service
+version: v2beta1
+
+pipelines:
+  deploy: |-
+    if [ "${BROKER_MESSAGE_BACKEND}" == "postgres" ] || [ "${BROKER_EVENT_BACKEND}" == "postgres" ] || [ "${BROKER_SESSIONS_BACKEND}" == "postgres" ]; then
+      create_deployments aeos-storage-dev
+      kubectl rollout status deployment/aeos-storage-dev -n default --timeout=120s
+    fi
+    if [ "${BROKER_CHUNK_BACKEND}" == "redis" ]; then
+      create_deployments aeos-redis-dev
+      kubectl rollout status deployment/aeos-redis-dev -n default --timeout=120s
+    fi
+    build_images --all
+    create_deployments --all
+  dev: |-
+    if [ "${BROKER_MESSAGE_BACKEND}" == "postgres" ] || [ "${BROKER_EVENT_BACKEND}" == "postgres" ] || [ "${BROKER_SESSIONS_BACKEND}" == "postgres" ]; then
+      create_deployments aeos-storage-dev
+      kubectl rollout status deployment/aeos-storage-dev -n default --timeout=120s
+    fi
+    if [ "${BROKER_CHUNK_BACKEND}" == "redis" ]; then
+      create_deployments aeos-redis-dev
+      kubectl rollout status deployment/aeos-redis-dev -n default --timeout=120s
+    fi
+    build_images --all
+    create_deployments --all
+
+    echo "Waiting for restart-controller hook job to complete..."
+    kubectl wait --for=condition=complete job -l app.kubernetes.io/component=restart-hook -n ${DEVSPACE_NAMESPACE:-default} --timeout=120s 2>/dev/null || true
+
+    # Patch deployment to add PVC for node modules.
+    # Skip when any postgres backend is active: the PVC shadows the image's node_modules
+    # before the dev container swap, causing a transient crash.
+    if [ "${BROKER_MESSAGE_BACKEND}" != "postgres" ] && [ "${BROKER_EVENT_BACKEND}" != "postgres" ] && [ "${BROKER_SESSIONS_BACKEND}" != "postgres" ]; then
+      kubectl patch deployment aeos-broker -n ${DEVSPACE_NAMESPACE:-default} --type=strategic -p \
+        '{"spec":{"template":{"spec":{"volumes":[{"name":"node-modules","persistentVolumeClaim":{"claimName":"aeos-broker-node-modules"}}],"containers":[{"name":"aeos-broker","volumeMounts":[{"name":"node-modules","mountPath":"/app/node_modules"}]}]}}}}' || true
+    fi
+
+    start_dev --all
+
+vars:
+  BROKER_POSTGRES_PASSWORD:
+    source: env
+    default: aeosdev123
+  BROKER_REDIS_PASSWORD:
+    source: env
+    default: aeosredisdev123
+  BROKER_EVENT_BACKEND:
+    source: env
+    default: memory
+  BROKER_SESSIONS_BACKEND:
+    source: env
+    default: memory
+
+images:
+  aeos-broker:
+    image: aeos-broker
+    dockerfile: ./aeos-broker/Dockerfile
+    context: ./aeos-broker
+    docker:
+      useBuildKit: true
+
+deployments:
+  aeos-broker:
+    namespace: default
+    helm:
+      chart:
+        path: ./chart
+      values:
+        app:
+          image:
+            repository: ${runtime.images.aeos-broker.image}
+            tag: ${runtime.images.aeos-broker.tag}
+          resources:
+            limits:
+              memory: "1024Mi"
+              cpu: "1000m"
+            requests:
+              memory: "256Mi"
+              cpu: "200m"
+        # Override security context for dev mode to allow DevSpace sync
+        podSecurityContext:
+          runAsNonRoot: false
+          runAsUser: 0
+          fsGroup: 0
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: true
+          readOnlyRootFilesystem: false
+          capabilities:
+            add:
+              - SETUID
+              - SETGID
+              - CHOWN
+              - FOWNER
+              - DAC_OVERRIDE
+        backends:
+          message: memory
+          event: memory
+          sessions: memory
+          chunk: memory
+        memory:
+          setAsDefault: true
+        persistence:
+          enabled: true
+          size: 1Gi
+        otelEnvironmentVariableSecrets:
+          enabled: true
+          namespaces:
+            - aeos-system
+            - default
+        extraPVCs:
+          - name: aeos-broker-node-modules
+            size: 1Gi
+
+dev:
+  aeos-broker:
+    imageSelector: aeos-broker
+    devImage: node:24-alpine
+    command: ["sh", "-c", "cd /app && npm install && npm run dev"]
+    namespace: default
+    logs:
+      lastLines: 50
+    sync:
+      - path: ./aeos-broker:/app
+        startContainer: true
+        disableDownload: true
+        uploadExcludeFile: .dockerignore
+        excludePaths:
+          - node_modules/
+    ssh:
+      enabled: true
+
+profiles:
+  - name: postgres-infra
+    activation:
+      - vars:
+          BROKER_MESSAGE_BACKEND: postgres
+      - vars:
+          BROKER_EVENT_BACKEND: postgres
+      - vars:
+          BROKER_SESSIONS_BACKEND: postgres
+    patches:
+      - op: add
+        path: images.aeos-broker-migrate
+        value:
+          image: aeos-broker-migrate
+          dockerfile: ./aeos-broker/Dockerfile.migrate
+          context: ./aeos-broker
+          docker:
+            useBuildKit: true
+      - op: add
+        path: deployments.aeos-storage-dev
+        value:
+          namespace: default
+          helm:
+            chart:
+              path: ../../charts/aeos-storage-dev
+            releaseName: aeos-storage-dev
+      - op: add
+        path: deployments.aeos-broker.helm.values.database
+        value:
+          url: "postgres://postgres:${BROKER_POSTGRES_PASSWORD}@aeos-storage-dev:5432/aeos?sslmode=disable"
+      - op: add
+        path: deployments.aeos-broker.helm.values.migrate
+        value:
+          image:
+            repository: ${runtime.images.aeos-broker-migrate.image}
+            tag: ${runtime.images.aeos-broker-migrate.tag}
+  - name: broker-postgres
+    activation:
+      - vars:
+          BROKER_MESSAGE_BACKEND: postgres
+    patches:
+      - op: replace
+        path: deployments.aeos-broker.helm.values.backends.message
+        value: postgres
+  - name: broker-events-postgres
+    activation:
+      - vars:
+          BROKER_EVENT_BACKEND: postgres
+    patches:
+      - op: replace
+        path: deployments.aeos-broker.helm.values.backends.event
+        value: postgres
+  - name: broker-sessions-postgres
+    activation:
+      - vars:
+          BROKER_SESSIONS_BACKEND: postgres
+    patches:
+      - op: replace
+        path: deployments.aeos-broker.helm.values.backends.sessions
+        value: postgres
+  - name: broker-redis
+    activation:
+      - vars:
+          BROKER_CHUNK_BACKEND: redis
+    patches:
+      - op: add
+        path: deployments.aeos-redis-dev
+        value:
+          namespace: default
+          helm:
+            chart:
+              path: ../../charts/aeos-redis-dev
+            releaseName: aeos-redis-dev
+            values:
+              password: ${BROKER_REDIS_PASSWORD}
+      - op: replace
+        path: deployments.aeos-broker.helm.values.backends.chunk
+        value: redis
+      - op: add
+        path: deployments.aeos-broker.helm.values.redis
+        value:
+          url: "redis://:${BROKER_REDIS_PASSWORD}@aeos-redis-dev:6379"
+          keyPrefix: "aeos-broker"
+          connectTimeoutMs: 10000

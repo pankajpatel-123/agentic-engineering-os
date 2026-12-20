@@ -1,0 +1,27 @@
+# This kustomization.yaml is not intended to be run by itself,
+# since it depends on service name and namespace that are out of this kustomize package.
+# It should be run by config/default
+resources:
+# Alpha resources
+- bases/aeos.pankajpatel-123.github.io_agents.yaml
+- bases/aeos.pankajpatel-123.github.io_queries.yaml
+- bases/aeos.pankajpatel-123.github.io_models.yaml
+- bases/aeos.pankajpatel-123.github.io_tools.yaml
+- bases/aeos.pankajpatel-123.github.io_teams.yaml
+- bases/aeos.pankajpatel-123.github.io_a2aservers.yaml
+- bases/aeos.pankajpatel-123.github.io_mcpservers.yaml
+# Pre-alpha resources
+- bases/aeos.pankajpatel-123.github.io_executionengines.yaml
+# Alpha resources (Memory)
+- bases/aeos.pankajpatel-123.github.io_memories.yaml
+# +kubebuilder:scaffold:crdkustomizeresource
+
+patches:
+# [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix.
+# patches here are for enabling the conversion webhook for each CRD
+# +kubebuilder:scaffold:crdkustomizewebhookpatch
+
+# [WEBHOOK] To enable webhook, uncomment the following section
+# the following config is for teaching kustomize how to do kustomization for CRDs.
+configurations:
+- kustomizeconfig.yaml

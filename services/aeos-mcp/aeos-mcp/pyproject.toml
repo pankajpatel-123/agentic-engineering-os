@@ -1,0 +1,88 @@
+[project]
+name = "aeos-mcp"
+version = "0.1.0"
+description = "Model Context Protocol server for Aeos resources"
+authors = [
+    {name = "McKinsey Agent Platform Team"}
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=3.4.10,<4.0.0",
+    "pydantic>=2.0.0",
+    "kubernetes-asyncio>=24.0.0,<34.0.0",
+    "setuptools>=84.1.0",
+    "urllib3>=2.8.0",
+    "aeos-sdk",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Repository = "https://github.com/pankajpatel-123/agentic-engineering-os"
+Documentation = "https://pankajpatel-123.github.io/agentic-engineering-os/user-guide/samples/mcp-servers/"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project.optional-dependencies]
+dev = [
+    "pyright>=1.1.402",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[project.scripts]
+aeos-mcp = "aeos_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aeos_mcp"]
+
+# Black configuration
+[tool.black]
+line-length = 120
+target-version = ['py312']
+include = '\.pyi?$'
+
+# Flake8 configuration
+[tool.flake8]
+max-line-length = 120
+extend-ignore = ["E203", "W503"]
+
+# isort configuration
+[tool.isort]
+profile = "black"
+line_length = 120
+multi_line_output = 3
+include_trailing_comma = true
+
+# MyPy configuration
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+
+# Pytest configuration
+[tool.pytest.ini_options]
+pythonpath = [
+    "."
+]
+testpaths = [
+    "tests"
+]
+
+[tool.uv.sources]
+aeos-sdk = { path = "aeos_sdk-0.3.0rc0-py3-none-any.whl" }
+
+[tool.uv]
+# Security floor: authlib <=1.7.2 is affected by CVE-2026-104056 (XRAY-1104189).
+# authlib is pulled transitively via fastmcp; pin the minimum to the patched release.
+constraint-dependencies = ["authlib>=1.8.0", "dnspython>=2.9.2", "joserfc>=1.7.6", "multidict>=6.9.1,<7", "opentelemetry-api>=1.45.2", "pyasn1>=0.6.5"]

@@ -1,0 +1,117 @@
+---
+title: Core Architecture
+description: AEOS's platform services, how they connect, storage backends, and cloud deployment
+---
+
+# Core Architecture
+
+AEOS is a set of Kubernetes services built around a controller that reconciles custom resources. This page covers those components, how they connect to each other and to external tools and agents, the storage backends AEOS supports, and how it fits into a cloud deployment.
+
+For how an individual request runs and is persisted, see [Query Execution Flow](/reference/query-execution). For the resources themselves, see [Resources](/reference/resources) and [Resource Relationships](/reference/relationships).
+
+## Services and components
+
+AEOS runs in two parts. The **`aeos-system` namespace** holds the control plane — the controller that reconciles resources plus the execution engines it dispatches to. A **tenant namespace** holds the services you and your agents interact with — the REST/A2A API, the dashboard, and the broker — alongside the resources you create. Execution engines call out to model providers and any external MCP servers or A2A agents, and stream partial output to the broker.
+
+```mermaid
+%%{init: {'themeVariables': {'fontSize': '18px'}, 'flowchart': {'rankSpacing': 80, 'nodeSpacing': 50}}}%%
+flowchart LR
+    subgraph aeossystem["aeos-system namespace"]
+        direction TB
+        controller["aeos-controller<br/>reconcile + webhooks"]
+        completions["aeos-completions<br/>default execution engine"]
+        engines["named execution engines<br/>LangChain, Claude SDK, …"]
+    end
+
+    subgraph tenant["tenant namespace (e.g. default)"]
+        direction TB
+        api["aeos-api<br/>REST + A2A gateway"]
+        dashboard["aeos-dashboard<br/>web UI"]
+        broker["aeos-broker<br/>streaming + memory"]
+    end
+
+    model["Model provider<br/>/ AI gateway"]
+    external["External MCP servers<br/>& A2A agents"]
+
+    dashboard --> api
+    controller -.->|"reconciles resources"| tenant
+    controller -->|"A2A · runs queries"| completions
+    controller -->|"A2A"| engines
+    api -->|"stream"| broker
+    completions -->|"stream"| broker
+    completions --> model
+    completions --> external
+```
+
+| Component | Role | Reference |
+| --- | --- | --- |
+| **AEOS controller** | Reconciles AEOS resources; runs validating/mutating webhooks; dispatches queries. Leader-elected. | — |
+| **Completions engine** | Default executor — runs the LLM turn loop, tool calls, team orchestration, memory, and streaming. A standalone A2A service. | [aeos-completions](/developer-guide/services/aeos-completions) |
+| **aeos-api** | REST gateway for AEOS resources and queries; also hosts the A2A gateway that exposes agents. | [aeos-api](/developer-guide/services/aeos-api) |
+| **aeos-broker** | Event bus for streaming chunks and conversation memory (in-memory by default; PostgreSQL/Redis backends optional). | [aeos-broker](/developer-guide/services/aeos-broker) |
+| **aeos-dashboard** | Web UI for managing resources and chatting with agents and teams. | [Dashboard](/developer-guide/aeos-dashboard) |
+| **Gateway** | Kubernetes Gateway API (NGINX Gateway Fabric) that exposes services and routes outside the cluster. | [Gateway](/developer-guide/aeos-gateway) |
+
+Named execution engines (LangChain, Claude Agent SDK, and others) plug in alongside the completions engine — an agent opts into one via `spec.executionEngine`, and the controller dispatches to it over A2A. See the [services overview](/developer-guide/services) for the full list.
+
+## Connecting MCP servers and A2A agents
+
+AEOS extends an agent's reach through two external integration points, both modelled as resources the controller watches:
+
+- **MCP servers** — an [`MCPServer`](/reference/resources/mcpserver) registers a Model Context Protocol endpoint. AEOS discovers its tools and surfaces them as `Tool` resources that agents can call. Per-user credentials are handled with query-level header overrides (see [User-authorised MCP servers](/tutorials/user-authorised-mcp-servers)); for building your own, see [MCP server samples](/user-guide/samples/mcp-servers).
+- **A2A agents** — an [`A2AServer`](/reference/resources/a2aserver) points at a remote Agent-to-Agent server. AEOS discovers the agents it advertises and creates local `Agent` resources backed by the `a2a` execution engine, so a remote agent is queried exactly like a native one. To build a compatible server, see [Building A2A servers](/developer-guide/building-a2a-servers).
+
+## Storage backends
+
+AEOS supports two storage backends for its resources; the choice is a deployment decision and is transparent to clients using `kubectl` or the AEOS API.
+
+- **etcd (default)** — AEOS resources are installed as CRDs and stored in etcd alongside standard Kubernetes objects. Simplest to run; best for small-to-medium installs.
+- **PostgreSQL (aggregated)** — a [Kubernetes aggregated API server](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/apiserver-aggregation/) serves the `aeos.pankajpatel-123.github.io` group from a PostgreSQL database instead of etcd. Better for large resource counts, with `pg_notify`-driven cross-replica watch delivery. It has no watch cache, so every `LIST` reads all rows from PostgreSQL, and with aggregator routing, extra replicas share reads but make writes and watches slower. See [Scalability](/reference/scalability#storage-backend) for the measurements.
+
+<img src="/aeos-core-aggregated.jpg" alt="Aggregated Core Architecture" style={{maxWidth: '800px', width: '100%'}} />
+
+The two backends hold independent copies of the resources, so switching does not move data. See [Migrating between storage backends](/operations-guide/postgres-storage-backend#migrating-between-storage-backends) before changing the backend on an install that holds resources you care about.
+
+See [Query Execution Flow → How the query is stored](/reference/query-execution#how-the-query-is-stored) for how a query moves through each backend, [PostgreSQL Storage Backend](/operations-guide/postgres-storage-backend) for setup and operation, and [Scalability](/reference/scalability) for capacity and performance.
+
+## Deploying on AWS and Azure
+
+AEOS runs on any conformant Kubernetes cluster — EKS, GKE, or AKS. Two deployment concerns are cloud-specific:
+
+- **Managed PostgreSQL** — the aggregated backend works with any Postgres that allows logical replication: Amazon RDS, Azure Database for PostgreSQL, or Google Cloud SQL. Setup for each is covered in [PostgreSQL Storage Backend](/operations-guide/postgres-storage-backend).
+- **Cloud identity for models** — models authenticate with cloud credentials rather than static keys: Azure Managed Identity or Workload Identity for Azure OpenAI, and IAM roles for AWS Bedrock. See [Models](/reference/resources/models) for the auth options per provider.
+
+For provisioning clusters with Terraform, [Cloud Infrastructure Provisioning](/operations-guide/provisioning) covers EKS and GKE; there is no dedicated AKS walkthrough yet, but AEOS installs on AKS the same way via [Deploying AEOS](/operations-guide/deploying-aeos).
+
+## Connecting an AI gateway
+
+AEOS reaches models over HTTP, so it works with any OpenAI-compatible or Azure AI gateway. Point a `Model` at the gateway with `spec.config.<provider>.baseUrl` and supply credentials from a Secret (or a cloud managed identity):
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Model
+metadata:
+  name: gateway-model
+spec:
+  provider: openai
+  model:
+    value: gpt-4o
+  config:
+    openai:
+      baseUrl:
+        value: https://my-ai-gateway.example.com/v1
+      apiKey:
+        valueFrom:
+          secretKeyRef:
+            name: gateway-credentials
+            key: token
+```
+
+See [Models](/reference/resources/models) for the full provider configuration and [Model URL Security](/operations-guide/model-url-security) for hardening gateway connections.
+
+## Related
+
+- [Query Execution Flow](/reference/query-execution) — how a query runs and is stored.
+- [Resources](/reference/resources) — the AEOS CRDs.
+- [Services](/developer-guide/services) — the runtime services in detail.
+- [PostgreSQL Storage Backend](/operations-guide/postgres-storage-backend) and [Scalability](/reference/scalability) — running AEOS at scale.

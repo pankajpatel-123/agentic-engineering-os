@@ -1,0 +1,185 @@
+{{- if .Values.restartController.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-controller
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+spec:
+  ttlSecondsAfterFinished: 60
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "aeos-broker.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: restart-hook
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: {{ include "aeos-broker.fullname" . }}-restart-hook
+      containers:
+      - name: restart-controller
+        image: docker.io/alpine/k8s:1.28.3@sha256:80cc5c2761e25873a2f15899354cc0fd0b7b3485499be01ece6573834b0b5b15
+        imagePullPolicy: IfNotPresent
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          echo "Waiting for aeos-broker deployment to be ready..."
+
+          # Wait for aeos-broker deployment to be ready
+          if ! kubectl rollout status deployment/{{ include "aeos-broker.fullname" . }} -n {{ .Release.Namespace }} --timeout=120s; then
+            echo "Error: aeos-broker deployment did not become ready"
+            exit 1
+          fi
+
+          echo "aeos-broker is ready. Restarting aeos-controller and aeos-completions to pick up broker configuration..."
+
+          # Check if aeos-controller-devspace exists first (DevSpace deployment)
+          if kubectl get deployment aeos-controller-devspace -n {{ .Values.restartController.namespace }} >/dev/null 2>&1; then
+            echo "Found aeos-controller-devspace, restarting..."
+            kubectl rollout restart deployment/aeos-controller-devspace -n {{ .Values.restartController.namespace }}
+            kubectl rollout status deployment/aeos-controller-devspace -n {{ .Values.restartController.namespace }} --timeout=120s
+          # Otherwise check for regular aeos-controller deployment
+          elif kubectl get deployment aeos-controller -n {{ .Values.restartController.namespace }} >/dev/null 2>&1; then
+            echo "Found aeos-controller, restarting..."
+            kubectl rollout restart deployment/aeos-controller -n {{ .Values.restartController.namespace }}
+            kubectl rollout status deployment/aeos-controller -n {{ .Values.restartController.namespace }} --timeout=120s
+          else
+            echo "Warning: No aeos-controller deployment found in {{ .Values.restartController.namespace }} namespace"
+          fi
+
+          if kubectl get deployment aeos-completions -n {{ .Values.restartController.namespace }} >/dev/null 2>&1; then
+            echo "Found aeos-completions, restarting..."
+            kubectl rollout restart deployment/aeos-completions -n {{ .Values.restartController.namespace }}
+            kubectl rollout status deployment/aeos-completions -n {{ .Values.restartController.namespace }} --timeout=120s
+          else
+            echo "Warning: No aeos-completions deployment found in {{ .Values.restartController.namespace }} namespace"
+          fi
+
+          echo "Successfully restarted aeos services"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-broker
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments/status"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-broker
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-broker
+subjects:
+- kind: ServiceAccount
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-controller
+  namespace: {{ .Values.restartController.namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  resourceNames: ["aeos-controller", "aeos-controller-devspace", "aeos-completions"]
+  verbs: ["get", "list", "watch", "patch"]
+- apiGroups: ["apps"]
+  resources: ["deployments/status"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-controller
+  namespace: {{ .Values.restartController.namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-hook
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook-controller
+subjects:
+- kind: ServiceAccount
+  name: {{ include "aeos-broker.fullname" . }}-restart-hook
+  namespace: {{ .Release.Namespace }}
+{{- end }}

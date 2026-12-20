@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: aeos-relay
+  name: codex-personal
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: codex-personal}
+  template:
+    metadata:
+      labels: {app: codex-personal}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: relay
+          image: ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-api:0.3.0-rc
+          command: ["/app/.venv/bin/python", "-B", "/relay/relay.py", "serve"]
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: code, mountPath: /relay, readOnly: true}
+            - {name: requests, mountPath: /tmp}
+      volumes:
+        - name: code
+          configMap: {name: codex-personal}
+        - name: requests
+          emptyDir: {medium: Memory, sizeLimit: 4Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: aeos-relay
+  name: codex-personal
+spec:
+  selector: {app: codex-personal}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: aeos-relay
+  name: codex-personal
+spec:
+  podSelector:
+    matchLabels: {app: codex-personal}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: aeos-system}
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress: []
+---
+apiVersion: aeos.pankajpatel-123.github.io/v1prealpha1
+kind: ExecutionEngine
+metadata:
+  namespace: default
+  name: codex-personal
+spec:
+  address:
+    value: http://codex-personal.aeos-relay.svc.cluster.local:8080
+  description: Personal Codex dashboard client on the main laptop
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: default
+  name: aeos-delivery-qa
+spec:
+  podSelector:
+    matchLabels: {app: aeos-delivery-qa}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: default
+  name: aeos-delivery-install
+spec:
+  podSelector:
+    matchLabels: {app: aeos-delivery-install}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8, 100.64.0.0/10]
+      ports:
+        - {protocol: TCP, port: 443}

@@ -1,0 +1,27 @@
+FROM golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0 AS helm-builder
+ENV GOTOOLCHAIN=local
+WORKDIR /src
+RUN go mod download helm.sh/helm/v3@v3.22.2 && \
+    cp -R "$(go env GOPATH)/pkg/mod/helm.sh/helm/v3@v3.22.2/." . && \
+    chmod -R u+w . && \
+    go get golang.org/x/crypto@v0.60.0 golang.org/x/net@v0.64.0 && \
+    CGO_ENABLED=0 go build -mod=readonly -ldflags='-s -w -X helm.sh/helm/v3/internal/version.version=v3.22.2' -o /helm ./cmd/helm
+
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
+
+RUN adduser --system --uid 1001 --home /home/aeos aeos && \
+  apt-get update && \
+  apt-get install -y --no-install-recommends curl && \
+  rm -rf /var/lib/apt/lists/*
+COPY --from=helm-builder /helm /usr/local/bin/helm
+
+COPY --from=ghcr.io/astral-sh/uv:0.11.21 /uv /uvx /bin/
+
+WORKDIR /app/aeos-api
+COPY aeos-api/pyproject.toml aeos-api/uv.lock ./
+COPY aeos-api/out/aeos_sdk*.whl ./out/
+RUN uv sync --frozen --no-install-project
+
+ENV HOME=/home/aeos
+USER aeos
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD ["curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8000/health"]

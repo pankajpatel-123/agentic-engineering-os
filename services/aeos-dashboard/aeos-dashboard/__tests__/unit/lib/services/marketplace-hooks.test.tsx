@@ -1,0 +1,189 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { renderHook, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { toast } from 'sonner';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { marketplaceService } from '@/lib/services/marketplace';
+import {
+  useCreateMarketplaceSource,
+  useDeleteMarketplaceSource,
+  useGetMarketplaceItems,
+  useInstallMarketplaceItem,
+  useMarketplaceCanEdit,
+  useMarketplaceSources,
+} from '@/lib/services/marketplace-hooks';
+
+vi.mock('@/providers/NamespaceProvider', () => ({
+  useNamespace: () => ({ namespace: 'team-a', readOnlyMode: false }),
+}));
+
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+
+vi.mock('@/lib/services/marketplace', () => ({
+  marketplaceService: {
+    getMarketplaceItems: vi.fn(),
+    getMarketplaceSources: vi.fn(),
+    getMarketplaceSourcePermissions: vi.fn(),
+    createMarketplaceSource: vi.fn(),
+    deleteMarketplaceSource: vi.fn(),
+    installMarketplaceItem: vi.fn(),
+  },
+}));
+
+const createWrapper = () => {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+  return function Wrapper({ children }: { children: ReactNode }) {
+    return (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+  };
+};
+
+describe('marketplace query hooks', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('useGetMarketplaceItems fetches items for the active namespace', async () => {
+    vi.mocked(marketplaceService.getMarketplaceItems).mockResolvedValueOnce({
+      items: [{ id: 'item-1' }],
+      total: 1,
+      page: 1,
+      pageSize: 1,
+    } as never);
+    const { result } = renderHook(() => useGetMarketplaceItems(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(marketplaceService.getMarketplaceItems).toHaveBeenCalledWith(
+      'team-a',
+      undefined,
+    );
+    expect(result.current.data?.items).toHaveLength(1);
+  });
+
+  it('useMarketplaceSources fetches the namespace source list', async () => {
+    vi.mocked(marketplaceService.getMarketplaceSources).mockResolvedValueOnce([
+      { name: 'a', url: 'https://a.test/marketplace.json' },
+    ]);
+    const { result } = renderHook(() => useMarketplaceSources(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(marketplaceService.getMarketplaceSources).toHaveBeenCalledWith(
+      'team-a',
+    );
+    expect(result.current.data).toHaveLength(1);
+  });
+
+  it('useMarketplaceCanEdit reads the permission probe', async () => {
+    vi.mocked(
+      marketplaceService.getMarketplaceSourcePermissions,
+    ).mockResolvedValueOnce({ canEdit: false });
+    const { result } = renderHook(() => useMarketplaceCanEdit(), {
+      wrapper: createWrapper(),
+    });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.canEdit).toBe(false);
+  });
+});
+
+describe('marketplace mutation hooks', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('useCreateMarketplaceSource calls the service and invalidates on success', async () => {
+    vi.mocked(marketplaceService.createMarketplaceSource).mockResolvedValueOnce(
+      {
+        name: 'x',
+        url: 'https://x.test/marketplace.json',
+      },
+    );
+    const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
+    const { result } = renderHook(() => useCreateMarketplaceSource(), {
+      wrapper: createWrapper(),
+    });
+
+    result.current.mutate({
+      name: 'x',
+      url: 'https://x.test/marketplace.json',
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(marketplaceService.createMarketplaceSource).toHaveBeenCalledWith(
+      'team-a',
+      {
+        name: 'x',
+        url: 'https://x.test/marketplace.json',
+      },
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['marketplace'] });
+  });
+
+  it('useCreateMarketplaceSource toasts on error', async () => {
+    vi.mocked(marketplaceService.createMarketplaceSource).mockRejectedValueOnce(
+      new Error('409'),
+    );
+    const { result } = renderHook(() => useCreateMarketplaceSource(), {
+      wrapper: createWrapper(),
+    });
+
+    result.current.mutate({
+      name: 'x',
+      url: 'https://x.test/marketplace.json',
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(toast.error).toHaveBeenCalled();
+  });
+
+  it('useDeleteMarketplaceSource deletes by name and invalidates', async () => {
+    vi.mocked(marketplaceService.deleteMarketplaceSource).mockResolvedValueOnce(
+      undefined,
+    );
+    const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
+    const { result } = renderHook(() => useDeleteMarketplaceSource(), {
+      wrapper: createWrapper(),
+    });
+
+    result.current.mutate('internal');
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(marketplaceService.deleteMarketplaceSource).toHaveBeenCalledWith(
+      'team-a',
+      'internal',
+    );
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['marketplace'] });
+  });
+
+  it('useInstallMarketplaceItem invalidates on success and toasts on error', async () => {
+    vi.mocked(marketplaceService.installMarketplaceItem).mockResolvedValueOnce(
+      {},
+    );
+    const { result } = renderHook(() => useInstallMarketplaceItem(), {
+      wrapper: createWrapper(),
+    });
+    result.current.mutate('phoenix');
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(marketplaceService.installMarketplaceItem).toHaveBeenCalledWith(
+      'phoenix',
+      'team-a',
+    );
+
+    vi.mocked(marketplaceService.installMarketplaceItem).mockRejectedValueOnce(
+      new Error('boom'),
+    );
+    const { result: errResult } = renderHook(
+      () => useInstallMarketplaceItem(),
+      {
+        wrapper: createWrapper(),
+      },
+    );
+    errResult.current.mutate('phoenix');
+    await waitFor(() => expect(errResult.current.isError).toBe(true));
+    expect(toast.error).toHaveBeenCalled();
+  });
+});

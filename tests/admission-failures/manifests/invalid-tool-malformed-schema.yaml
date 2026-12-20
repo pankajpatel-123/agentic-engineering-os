@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Tool
+metadata:
+  name: invalid-tool-malformed-schema
+spec:
+  type: http
+  inputSchema: "invalid json"  # Malformed JSON schema - should fail admission
+  http:
+    url: https://example.com

@@ -1,0 +1,248 @@
+---
+title: The AEOS CLI
+description: Install AEOS, manage resources, and run queries from your terminal with the AEOS CLI
+---
+
+import { Callout } from 'nextra/components'
+
+# The AEOS CLI
+
+`aeos` is the command-line interface for AEOS. It does three things:
+
+- **Installs and manages AEOS** on a Kubernetes cluster (`aeos install`, `aeos status`, `aeos uninstall`).
+- **Inspects and authors resources** — list agents, teams, models, tools, and queries; generate, export, and import them.
+- **Runs work** — one-off queries (`aeos query`) or an interactive chat session (`aeos chat`).
+
+## How it works
+
+The CLI is a thin client over two things:
+
+- **The Kubernetes API** (via your current `kubectl` context) for cluster operations and listing/managing resources. The CLI acts in the namespace of your kube context — check it with `aeos cluster get`.
+- **The `aeos-api` service** for running queries and chats. When you run a query, the CLI **port-forwards to the `aeos-api` service** and talks to it over `localhost`. This is why query commands need a reachable cluster and `kubectl` access — and why, inside a pod (e.g. an Argo workflow step), you use `faeos` instead, which calls the Kubernetes API directly.
+
+There's no separate login: the CLI uses whatever cluster your `kubectl` is pointed at.
+
+## Install and set up
+
+Run these commands in Bash from the root of the full platform checkout.
+
+```bash
+# Install the CLI (requires Node.js 18+).
+cd tools/aeos-cli
+npm ci
+npm run build
+npm link
+cd ../..
+
+# Check the version.
+aeos --version
+
+# Enable shell tab-completion (add to ~/.bashrc or ~/.zshrc to persist).
+eval "$(aeos completion bash)"     # bash
+eval "$(aeos completion zsh)"      # zsh
+```
+
+`aeos config` shows the effective configuration and where it came from (`~/.aeosrc.yaml`, a project `.aeosrc.yaml`, or `AEOS_*` environment variables):
+
+```bash
+aeos config
+```
+
+```text
+chat:
+  streaming: true
+  outputFormat: text
+marketplace:
+  repoUrl: https://github.com/mckinsey/agents-at-scale-marketplace
+  registry: oci://ghcr.io/mckinsey/agents-at-scale-marketplace/charts
+services:
+  reusePortForwards: false
+```
+
+## Command reference
+
+Run `aeos <command> --help` for the full options of any command. `aeos help` lists everything.
+
+### Install and lifecycle
+
+| Command | What it does |
+| --- | --- |
+| `aeos install [service...]` | Install AEOS (or specific services) via Helm. `-y` to auto-confirm, `--wait-for-ready 5m` to block until ready, `--aeos-version <v>` to pin. |
+| `aeos uninstall [service...]` | Uninstall AEOS or specific services. |
+| `aeos status [services...]` | Check system dependencies, cluster access, and service health. `--wait-for-ready [timeout]` polls until ready. |
+| `aeos cluster get` | Show the current Kubernetes context, namespace, and cluster IP. |
+| `aeos config` | Show the effective CLI configuration. |
+| `aeos routes` | Show gateway routes and their URLs (requires the localhost-gateway, installed in dev mode). |
+
+```bash
+aeos install --wait-for-ready 5m     # install everything, wait until ready
+aeos status                          # verify it's healthy
+```
+
+```text
+$ aeos cluster get
+context: minikube
+namespace: default
+type: minikube
+ip: 192.168.49.2
+```
+
+### Inspect resources
+
+Each list command takes `-o json` for machine-readable output.
+
+| Command | What it does |
+| --- | --- |
+| `aeos targets` | List every query target — agents, teams, models, and tools — as `type/name`. `-t agent` filters by type. |
+| `aeos agents` | List agents. |
+| `aeos teams` | List teams. |
+| `aeos models` | List models. |
+| `aeos tools` | List tools, grouped by MCP server. |
+| `aeos queries` | List queries with their status. `--sort-by <field>` sorts. |
+
+```bash
+$ aeos targets
+agent/default
+model/default
+tool/file-gateway-read-file
+...
+```
+
+`aeos queries` also has subcommands for working with a single query:
+
+| Subcommand | What it does |
+| --- | --- |
+| `aeos queries get <name>` | Show one query. `@latest` resolves to the most recent. `-o json\|markdown`, `-r` prints only the response content. |
+| `aeos queries delete [name]` | Delete a query, or `--all` to delete every query. |
+| `aeos queries resubmit <name>` | Re-run a query by clearing its status (`@latest` supported). |
+
+```bash
+aeos queries get @latest -r          # just the response text of the most recent query
+aeos queries delete my-query
+aeos queries delete --all
+aeos queries resubmit @latest
+```
+
+### Run work
+
+| Command | What it does |
+| --- | --- |
+| `aeos query <target> <message>` | Run a single query and print the response. Target is `agent/<name>`, `team/<name>`, `model/<name>`, or `tool/<name>`. |
+| `aeos chat [target]` | Open an interactive chat session that keeps conversation context. |
+
+```bash
+# One-off queries against any target type.
+aeos query agent/my-agent "What's the refund policy?"
+aeos query team/research-team "Summarise the latest on EVs."
+aeos query model/default "Explain rate limiting in one sentence."
+aeos query tool/get-coordinates '{"city":"Paris"}'
+
+# Output formats and conversation continuity.
+aeos query agent/my-agent "Hello" -o json
+aeos query agent/my-agent "Remember my name is Alice." --conversation-id chat-1
+aeos query agent/my-agent "What's my name?"  --conversation-id chat-1
+```
+
+`-o` accepts `yaml`, `json`, `name`, `events` (structured event stream), or `events-pretty` (human-readable event stream with color-coded reasons and expanded detail). `events` and `events-pretty` read the query's operation events from the broker through AEOS API. Without a broker they fall back to Kubernetes Events, which only carry the controller's `QueryExecution*` events. `--timeout`, `--session-id`, and `--conversation-id` are also available.
+
+`aeos agents query <name> <message>`, `aeos teams query <name> <message>`, and `aeos models query <name> <message>` are equivalent shorthands for the respective target type.
+
+Interactive chat:
+
+```bash
+aeos chat                # pick a target interactively
+aeos chat agent/default  # chat with a specific agent or model
+```
+
+### Create a model
+
+`aeos models create` is an interactive helper that creates a `Model` resource (and the backing API-key `Secret`) without writing YAML. Run it bare for prompts, or pass flags to skip them:
+
+```bash
+aeos models create default                       # interactive
+aeos models create default \                      # non-interactive
+  --type openai --model gpt-4o-mini \
+  --base-url https://api.openai.com/v1 \
+  --api-key "$OPENAI_API_KEY" --yes
+```
+
+Flags: `--type` (`openai`, `azure`, `bedrock`), `--model`, `--base-url`, `--api-key`, `--api-version` (Azure), `--yes` to skip confirmation.
+
+### Generate, export, import
+
+| Command | What it does |
+| --- | --- |
+| `aeos generate <kind> [name]` | Scaffold a resource from a template (interactive by default; `--no-interactive` for defaults). See the generators below. |
+| `aeos export` | Export resources to a YAML file. `-n` namespace, `-t` types, `-l` label selector, `-o` output path. |
+| `aeos import <file>` | Create resources from a YAML file. Errors if a resource already exists; use `--upsert` to create or update instead. |
+
+`aeos generate` (alias `aeos g`) scaffolds files on disk:
+
+| Generator | Scaffolds |
+| --- | --- |
+| `project` | A complete AEOS project — Helm chart, CI/CD, sample agents/teams/queries, model configs, RBAC. Flags include `--project-type empty\|with-samples`, `--namespace`, `--skip-models`, `--skip-git`. |
+| `agent` | An agent YAML in the current project (must be run inside a project). |
+| `team` | A team with selected agents and a strategy (sequential / round-robin / graph / selector). |
+| `query` | A query to test an agent or team. |
+| `mcp-server` | An MCP server with a Kubernetes deployment (Node.js / Deno / Go / Python). |
+| `marketplace` | A central marketplace repository structure for sharing components. |
+
+```bash
+aeos generate project my-project    # full project: charts, CI/CD, samples
+aeos g agent customer-support       # an agent in the current project
+aeos g team research-team           # a team with a chosen strategy
+
+aeos export -o backup.yaml                       # everything in the namespace
+aeos export -t agents,teams -o agents-teams.yaml # only some types
+aeos import backup.yaml                           # create; errors on existing resources
+aeos import backup.yaml --upsert                  # create or update (kubectl apply)
+```
+
+<Callout type="warning">
+`aeos export` includes application `Secret` resources with their data (base64-encoded, not encrypted). It omits Helm release records and service account token Secrets. Treat export files as sensitive and don't commit them.
+</Callout>
+
+Exported YAML contains desired state only. AEOS removes Kubernetes runtime metadata, status, ownership references, and finalizers so the file can be applied to another cluster. Controller-generated Tools and Agents are omitted; imported MCPServer and A2AServer resources regenerate them with ownership from the destination cluster.
+
+### Marketplace
+
+| Command | What it does |
+| --- | --- |
+| `aeos marketplace list` | List installable marketplace items (services, agents, executors). |
+| `aeos install marketplace/<category>/<name>` | Install a marketplace item. |
+| `aeos uninstall marketplace/<category>/<name>` | Uninstall it. |
+
+```bash
+aeos marketplace list
+aeos install marketplace/services/phoenix
+aeos install marketplace/agents/noah
+aeos uninstall marketplace/services/phoenix
+```
+
+Pin a version with `--marketplace-version <v>`. See the [marketplace repo](https://github.com/mckinsey/agents-at-scale-marketplace).
+
+### MCP authorization
+
+| Command | What it does |
+| --- | --- |
+| `aeos mcp auth login <server>` | Start an OAuth flow for an `MCPServer` (via aeos-api). Flags: `-n` namespace, `--no-open` (print the URL instead of opening a browser), `--scope`, `--timeout`, `--force` (fresh client registration). |
+| `aeos mcp auth logout <server>` | Clear stored OAuth state for an `MCPServer`. Flags: `-n` namespace, `--keep-client` (keep cached client credentials), `--delete-secret` (remove the whole token Secret). |
+
+```bash
+aeos mcp auth login my-server --no-open --scope "repo,read:org"
+aeos mcp auth logout my-server --delete-secret
+```
+
+### Open things
+
+| Command | What it does |
+| --- | --- |
+| `aeos dashboard` | Open the AEOS dashboard in your browser. |
+| `aeos docs` | Open this documentation in your browser. |
+| `aeos completion bash` / `zsh` | Print a shell completion script. |
+
+## Related
+
+- [Quickstart](/quickstart) — install, verify, and create your first model and agent.
+- [Run queries / chat with agents and teams](/user-guide/queries) — what `aeos query` / `aeos chat` create under the hood.
+- [Models](/user-guide/models), [Agents](/user-guide/agents), [Teams](/user-guide/teams), [Tools](/user-guide/tools) — the resources the CLI lists and runs.

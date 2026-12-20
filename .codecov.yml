@@ -1,0 +1,35 @@
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 0.1%
+        flags:
+          - aeos-cli
+          - combined-coverage
+    patch:
+      default:
+        target: auto
+        threshold: 0.1%
+
+flags:
+  aeos-cli:
+    paths:
+      - tools/aeos-cli/
+  combined-coverage:
+    paths:
+      - aeos/
+      - services/
+      - mcp/
+      - tests/
+
+ignore:
+  - "aeos/internal/storage/postgresql/wal_connection.go"
+  - "aeos/internal/storage/postgresql/postgresql.go"
+  - "aeos/cmd/main.go"
+  - "**/zz_generated.*.go"
+
+comment:
+  layout: "reach,diff,flags,tree"
+  behavior: default
+  require_changes: false

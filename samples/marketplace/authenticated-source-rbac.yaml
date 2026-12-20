@@ -1,0 +1,10 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: marketplace-source-internal-mirror-reader
+  namespace: team-a
+subjects: []
+roleRef:
+  kind: Role
+  name: marketplace-source-internal-mirror-reader
+  apiGroup: rbac.authorization.k8s.io

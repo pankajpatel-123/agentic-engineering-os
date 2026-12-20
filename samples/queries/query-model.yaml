@@ -1,0 +1,10 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: sample-model-query
+  namespace: default
+spec:
+  input: What is 2+2-9*6?
+  target:
+    name: default
+    type: model

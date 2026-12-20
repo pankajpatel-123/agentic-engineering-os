@@ -1,0 +1,1 @@
+cd services/aeos-broker/aeos-broker && npx lint-staged

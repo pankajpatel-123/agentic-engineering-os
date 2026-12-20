@@ -1,0 +1,86 @@
+version: 2
+
+updates:
+  # GitHub Actions
+  - package-ecosystem: github-actions
+    directory: '.github'
+    commit-message:
+      prefix: 'chore(actions): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # Terraform
+  - package-ecosystem: "terraform"
+    directories:
+      - "infrastructure/providers/aws"
+      - "infrastructure/providers/gcp"
+    commit-message:
+      prefix: 'chore(terraform): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # NPM - aeos-broker
+  - package-ecosystem: "npm"
+    directory: "services/aeos-broker/aeos-broker"
+    commit-message:
+      prefix: 'chore(npm): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # NPM - aeos-dashboard
+  - package-ecosystem: "npm"
+    directory: "services/aeos-dashboard"
+    commit-message:
+      prefix: 'chore(npm): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # NPM - docs
+  - package-ecosystem: "npm"
+    directory: "docs"
+    commit-message:
+      prefix: 'chore(npm): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # Go modules
+  - package-ecosystem: "gomod"
+    directories:
+      - "aeos"
+      - "tools/faeos"
+    commit-message:
+      prefix: 'chore(go): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # Python (uv)
+  - package-ecosystem: "uv"
+    directories:
+      - "services/aeos-api/aeos-api"
+      - "services/aeos-mcp/aeos-mcp"
+      - "lib/aeos-sdk"
+      - "lib/aeos-sdk/gen_sdk/overlay/python"
+    commit-message:
+      prefix: 'chore(python): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+
+  # Docker - scan for base image updates
+  - package-ecosystem: "docker"
+    directories:
+      - "services/aeos-api"
+      - "services/aeos-broker/aeos-broker"
+      - "services/aeos-dashboard"
+      - "services/aeos-mcp"
+    commit-message:
+      prefix: 'chore(docker): '
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1

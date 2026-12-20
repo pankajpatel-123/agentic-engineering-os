@@ -1,0 +1,118 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aeos-tenant.fullname" . }}-role
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-tenant.labels" . | nindent 4 }}
+rules:
+# AEOS resources - full access within namespace
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - agents
+  - a2aservers
+  - a2atasks
+  - executionengines
+  - mcpservers
+  - memories
+  - models
+  - queries
+  - teams
+  - tools
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
+# AEOS resource status and finalizers
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - agents/status
+  - a2aservers/status
+  - a2atasks/status
+  - executionengines/status
+  - mcpservers/status
+  - memories/status
+  - models/status
+  - queries/status
+  - teams/status
+  - tools/status
+  - agents/finalizers
+  - a2aservers/finalizers
+  - a2atasks/finalizers
+  - executionengines/finalizers
+  - mcpservers/finalizers
+  - memories/finalizers
+  - models/finalizers
+  - queries/finalizers
+  - teams/finalizers
+  - tools/finalizers
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups: [""]
+  resources: ["services", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
+  verbs: ["get", "list", "watch"]
+{{- if .Values.rbac.manageInfrastructure }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+{{- else if .Values.rbac.readableSecrets }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: {{ .Values.rbac.readableSecrets | toJson }}
+  verbs: ["get"]
+{{- end }}
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  - pods/log
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies", "ingresses"]
+  verbs: ["get", "list", "watch"]
+{{- if .Values.rbac.manageInfrastructure }}
+- apiGroups: [""]
+  resources: ["services", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
+  verbs: ["create", "delete", "patch", "update"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "delete", "list", "watch", "patch", "update"]
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  verbs: ["create", "delete", "patch", "update"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["create", "delete", "patch", "update"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies", "ingresses"]
+  verbs: ["create", "delete", "patch", "update"]
+{{- end }}
+{{- end }}

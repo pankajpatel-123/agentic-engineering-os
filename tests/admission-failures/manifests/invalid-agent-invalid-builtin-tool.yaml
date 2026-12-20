@@ -1,0 +1,11 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: invalid-agent-invalid-builtin-tool
+spec:
+  prompt: Test agent
+  modelRef:
+    name: nonexistent-model
+  tools:
+  - type: built-in
+    name: invalid-builtin  # Invalid built-in tool name - should fail admission

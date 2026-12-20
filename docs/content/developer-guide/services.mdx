@@ -1,0 +1,87 @@
+# Services
+
+AEOS provides a rich ecosystem of services that extend the platform's capabilities. These services are modular, Kubernetes-native components that can be installed and configured as needed.
+
+## Installing Services
+
+Use `make services` to install and configure additional service capabilities. The command will scan for services with manifest files and let you choose to install, run in dev mode, or uninstall each service.
+
+```bash
+make services
+```
+
+## Service Manifest Format
+
+Each service must include a `manifest.yaml` file that describes the service and its capabilities:
+
+```yaml
+name: aeos-broker
+description: In-memory storage with streaming support
+supports:
+  - dev
+  - install
+  - uninstall
+post-install-instructions: |
+  Service is now running at: http://aeos-broker:8080
+```
+
+The `post-install-instructions` field is optional and will be displayed after successful installation.
+
+## Service Commands
+
+Services follow a standard idiom using Make targets:
+
+- `make <service-name>-dev` - Run the service in development mode locally
+- `make <service-name>-install` - Build the container, push to cluster registry, and deploy using Helm
+- `make <service-name>-uninstall` - Remove the service deployment from the cluster
+
+The `install` command uses the `scripts/build-and-push.sh` helper to build and push container images to the cluster registry, then deploys the service using Helm charts.
+
+## Exposing Services
+
+Services are exposed through Kubernetes Gateway API using HTTPRoute resources. The AEOS quickstart sets up a gateway that services can use for external access.
+
+Individual services can also be exposed using `kubectl port-forward` (as shown in post-install instructions).
+
+## Available Services
+
+### Core Services
+
+- [Completions Engine](/developer-guide/services/aeos-completions) - Default execution engine for AEOS queries
+- [AEOS Broker](/developer-guide/services/aeos-broker) - In-memory storage with SSE streaming support; messages, operation events, and sessions can optionally be backed by Postgres and completion chunks by Redis Streams
+
+### AEOS API Services
+
+**AEOS API** includes the A2A Gateway functionality for agent-to-agent communication. See [AEOS API](/developer-guide/services/aeos-api) for complete documentation including:
+- Native AEOS REST APIs
+- OpenAI-compatible endpoints
+- A2A Gateway endpoints for agent-to-agent communication
+
+### Execution Engines
+- **LangChain Execution Engine** - A2A server for LangChain agent execution
+
+### Development Tools
+- **[AEOS Engineering Console](/developer-guide/aeos-dashboard)** - Next.js-based web interface for AEOS management
+- **AEOS API** - REST API for managing AEOS resources
+
+## Service Discovery and Annotations
+
+AEOS services use a standardized annotation system for discovery and integration:
+
+### Service Annotations
+
+Helm Charts can be annotated to provide metadata for discovery:
+
+```yaml
+# Chart.yaml
+annotations:
+  aeos.pankajpatel-123.github.io/service: "my-service"
+  aeos.pankajpatel-123.github.io/resources: "service,deployment"
+```
+
+### Annotation Schema
+
+| Annotation | Description | Example |
+|------------|-------------|---------|
+| `aeos.pankajpatel-123.github.io/service` | Service identifier for AEOS discovery | `langfuse` |
+| `aeos.pankajpatel-123.github.io/resources` | Resource types created by chart | `service,a2aserver` |

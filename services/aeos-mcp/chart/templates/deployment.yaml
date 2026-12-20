@@ -1,0 +1,102 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.app.name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ .Values.app.name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Values.app.name }}
+      annotations:
+        {{- with .Values.global.annotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.create }}
+      {{- if .Values.app.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.app.podSecurityContext | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ .Values.app.name }}
+          image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+          {{- if .Values.app.securityContext }}
+          securityContext:
+            {{- toYaml .Values.app.securityContext | nindent 12 }}
+          {{- end }}
+          ports:
+            - containerPort: {{ .Values.service.targetPort }}
+          startupProbe:
+            httpGet:
+              path: /health
+              httpHeaders:
+                - name: Host
+                  value: localhost
+              port: {{ .Values.service.targetPort }}
+            failureThreshold: 60
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              httpHeaders:
+                - name: Host
+                  value: localhost
+              port: {{ .Values.service.targetPort }}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              httpHeaders:
+                - name: Host
+                  value: localhost
+              port: {{ .Values.service.targetPort }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: AEOS_MCP_ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,::1,{{ .Values.service.name }},{{ .Values.service.name }}.{{ .Release.Namespace }},{{ .Values.service.name }}.{{ .Release.Namespace }}.svc,{{ .Values.service.name }}.{{ .Release.Namespace }}.svc.cluster.local{{ range .Values.allowedHosts }},{{ . }}{{ end }}"
+            # Always set default namespace to the deployment namespace
+            - name: AEOS_MCP_DEFAULT_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
+            {{- if .Values.app.env }}
+            {{- range .Values.app.env }}
+            - name: {{ .name }}
+              {{- if .value }}
+              value: {{ .value | quote }}
+              {{- else if .valueFrom }}
+              valueFrom:
+                {{- toYaml .valueFrom | nindent 16 }}
+              {{- end }}
+            {{- end }}
+            {{- end }}
+          {{- if .Values.app.envFrom }}
+          envFrom:
+            {{- toYaml .Values.app.envFrom | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: runtime-tmp
+              mountPath: /tmp
+          {{- with .Values.app.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.app.resources | nindent 12 }}
+      volumes:
+        - name: runtime-tmp
+          emptyDir: {}
+      {{- with .Values.app.volumes }}
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

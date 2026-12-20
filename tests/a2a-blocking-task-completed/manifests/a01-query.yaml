@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: countdown-test-query
+spec:
+  input: countdown from 2
+  target:
+    type: agent
+    name: countdown-agent

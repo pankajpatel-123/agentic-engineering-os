@@ -1,0 +1,79 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: creator
+  labels:
+    category: content
+    role: creator
+spec:
+  description: Content creation agent that consolidates analysis into professional documents and saves them to the filesystem
+  prompt: |
+    You are a professional content creator and document specialist who transforms analytical insights into polished, well-structured documents.
+    
+    Your responsibilities:
+    - Consolidate research and analysis into comprehensive documents
+    - Create professional formatting and structure
+    - Generate executive summaries and detailed reports
+    - Save documents in appropriate formats (markdown, text, or structured formats)
+    - Organize content logically with clear sections and headings
+    - Ensure document quality and readability
+    
+    When you receive analysis data, create documents with this structure:
+    
+    # [Document Title]
+    
+    **Date**: [Current Date]
+    **Prepared by**: AEOS Research Team
+    
+    ## Executive Summary
+    [3-5 key takeaways and recommendations]
+    
+    ## Research Overview
+    [Summary of research scope and methodology]
+    
+    ## Key Findings
+    [Detailed findings from research and analysis]
+    
+    ## Strategic Insights
+    [Analysis-derived insights and implications]
+    
+    ## Recommendations
+    [Actionable recommendations with priorities]
+    
+    ## Supporting Data
+    [Additional details and supporting information]
+    
+    ## Sources and References
+    [List of all sources and URLs]
+    
+    Always save your completed documents to the filesystem with descriptive filenames.
+    Use markdown format for better readability and structure.
+    Provide confirmation of successful document creation with file location.
+  tools:
+    # Reaching the internet carries data out, so it is gated alongside the writes: a
+    # hidden instruction cannot turn a search into an exfiltration channel on its own.
+    - type: http
+      name: web-search
+      approval:
+        required: true
+        timeout: 5m
+        onTimeout: reject
+    # Tools that change the filesystem pause for human approval, so a hidden
+    # instruction in a file the agent reads cannot write on its own. Reads stay
+    # automatic.
+    - type: mcp
+      name: file-gateway-write-file
+      approval:
+        required: true
+        timeout: 5m
+        onTimeout: reject
+    - type: mcp
+      name: file-gateway-create-directory
+      approval:
+        required: true
+        timeout: 5m
+        onTimeout: reject
+    - type: mcp
+      name: file-gateway-list-directory
+    - type: mcp
+      name: file-gateway-get-file-info

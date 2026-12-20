@@ -1,0 +1,153 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aeos-apiserver:system:auth-delegator
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccountName }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aeos-apiserver:extension-apiserver-authentication-reader
+  namespace: kube-system
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccountName }}
+    namespace: {{ .Release.Namespace }}
+{{- if not .Values.parameterNamespaces }}{{ fail "parameterNamespaces must contain at least one namespace" }}{{ end }}
+{{- if ne (len .Values.parameterNamespaces) (len (uniq .Values.parameterNamespaces)) }}{{ fail "duplicate namespace" }}{{ end }}
+{{- range $ns := .Values.parameterNamespaces }}
+{{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}{{ fail "invalid namespace in parameterNamespaces" }}{{ end }}
+{{- end }}
+{{- range .Values.parameterNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: {{ . | quote }}
+  name: aeos-apiserver-parameter-resolution
+  labels:
+    {{- include "aeos-apiserver.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+  {{- with $.Values.parameterSecretNames }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+    resourceNames: {{ . | toJson }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: {{ . | quote }}
+  name: aeos-apiserver-parameter-resolution
+  labels:
+    {{- include "aeos-apiserver.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aeos-apiserver-parameter-resolution
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Values.serviceAccountName }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- if .Values.policy.cel.enabled }}
+---
+# The ValidatingAdmissionPolicy admission plugin watches policy objects from the
+# host kube-apiserver to enforce CEL policy on Aeos resources in apiserver mode.
+# Without this the plugin's informers cannot sync and policy enforcement is inert.
+# Namespaces are needed so the plugin can evaluate a binding's namespaceSelector
+# (and CEL that references namespaceObject); without it selector-scoped bindings
+# silently never match.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aeos-apiserver-admission-policy
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  {{- /* paramKind policies need list/watch on the param resource or the informer never
+    syncs and the policy silently never matches. The parameter-resolution role above is
+    get-only, so a ConfigMap/Secret paramKind must add its own list/watch rule here via
+    policy.extraParamRules, scoped as narrowly as the deployment allows. */}}
+  {{- with .Values.policy.extraParamRules }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aeos-apiserver-admission-policy
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aeos-apiserver-admission-policy
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccountName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.policy.thirdPartyWebhooks.enabled }}
+---
+# The webhook admission plugins watch the webhook configurations from the host kube-apiserver to
+# know which webhooks to call for a given resource. Without this the managers' informers cannot
+# sync, and — as with the policy plugin — upstream does not degrade: every write stalls and is
+# then rejected. Read-only: the apiserver never writes these objects.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aeos-apiserver-admission-webhooks
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
+    verbs: ["get", "list", "watch"]
+  # Webhook matching evaluates namespaceSelector, so the namespace informer is load-bearing here
+  # too. Granted independently of the policy role: third-party webhooks can run with
+  # policy.cel.enabled=false, and then nothing else would grant it.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: aeos-apiserver-admission-webhooks
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aeos-apiserver-admission-webhooks
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccountName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

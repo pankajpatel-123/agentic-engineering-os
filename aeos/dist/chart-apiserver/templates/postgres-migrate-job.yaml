@@ -1,0 +1,61 @@
+{{- if .Values.postgresql.migration.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aeos-apiserver-postgres-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "aeos-apiserver.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+        {{- if .Values.postgresql.sslSecretName }}
+        fsGroup: {{ .Values.containerSecurityContext.runAsGroup | default .Values.postgresql.sslFsGroup }}
+        {{- end }}
+      containers:
+        - name: postgres-migrate
+          image: {{ include "aeos-apiserver.migrateImage" . }}
+          imagePullPolicy: {{ .Values.migrate.image.pullPolicy }}
+          args:
+            - -path
+            - /migrations
+            - -database
+            - {{ include "aeos-apiserver.postgresMigrateUrl" . | quote }}
+            - up
+          env:
+            {{- include "aeos-apiserver.postgresMigrateEnv" . | nindent 12 }}
+          {{- if .Values.postgresql.sslSecretName }}
+          volumeMounts:
+            - name: postgres-tls
+              mountPath: /etc/aeos/postgres-tls
+              readOnly: true
+          {{- end }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+      {{- if .Values.postgresql.sslSecretName }}
+      volumes:
+        - name: postgres-tls
+          secret:
+            secretName: {{ .Values.postgresql.sslSecretName }}
+            defaultMode: 0640
+      {{- end }}
+{{- end }}

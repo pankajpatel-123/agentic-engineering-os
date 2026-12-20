@@ -1,0 +1,5 @@
+apiVersion: v2
+name: aeos-access
+description: Optional namespace permissions for AEOS
+version: 0.1.0
+type: application

@@ -1,0 +1,100 @@
+{{- if .Values.rbac.create }}
+{{- $namespaces := .Values.watchNamespaces }}
+{{- if .Values.namespaceScopedDiscovery }}
+{{- $namespaces = list (include "aeos-completions.namespace" .) }}
+{{- end }}
+{{- if not $namespaces }}{{ fail "watchNamespaces must contain at least one namespace" }}{{ end }}
+{{- if ne (len $namespaces) (len (uniq $namespaces)) }}{{ fail "duplicate namespace" }}{{ end }}
+{{- range $ns := $namespaces }}
+{{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}{{ fail "invalid namespace in watchNamespaces" }}{{ end }}
+{{- end }}
+{{- range $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "aeos-completions.fullname" $ }}
+  namespace: {{ . | quote }}
+  labels:
+    app: aeos-completions
+rules:
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - agents
+  - teams
+  - models
+  - queries
+  - mcpservers
+  - memories
+  - tools
+  - a2aservers
+  - executionengines
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - memories/status
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2atasks
+  verbs:
+  - create
+  - get
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2atasks/status
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+{{- if or $.Values.rbac.allowAllSecrets $.Values.rbac.secretNames }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  {{- if not $.Values.rbac.allowAllSecrets }}
+  resourceNames: {{ $.Values.rbac.secretNames | toJson }}
+  {{- end }}
+  verbs: ["get"]
+{{- end }}
+{{- if $.Values.otelDiscovery }}
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["otel-environment-variables"]
+  verbs: ["list"]
+{{- end }}
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "aeos-completions.fullname" $ }}
+  namespace: {{ . | quote }}
+  labels:
+    app: aeos-completions
+subjects:
+- kind: ServiceAccount
+  name: {{ include "aeos-completions.serviceAccountName" $ }}
+  namespace: {{ include "aeos-completions.namespace" $ }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "aeos-completions.fullname" $ }}
+{{- end }}
+{{- end }}

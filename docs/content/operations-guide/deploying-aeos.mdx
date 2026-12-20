@@ -1,0 +1,271 @@
+# Deploying AEOS
+
+Deploy AEOS locally using the CLI, Helm, or to remote clusters with registry-based deployment.
+
+## Required resources
+
+Running AEOS requires at least 2 vCPU and 4 GiB of RAM. Further resource consumption depends on individual workflows and load.
+
+## Install with the CLI
+
+For the standard CLI install, follow the [Quickstart](/quickstart), which is kept current and tested. This page covers: Helm and remote-cluster deployment, storage backends, private registries, CI/CD RBAC, and multi-tenant operation.
+
+### Storage backend
+
+`aeos install` reads the storage backend from `.aeosrc.yaml`. The default is `etcd`, which stores resources as CRDs. The PostgreSQL path uses an aggregated API server backed by Postgres and is suited for larger fleets, oversize resources, or shared-DB strategies.
+
+To use PostgreSQL, add a `storage` block to `.aeosrc.yaml`:
+
+```yaml
+storage:
+  backend: postgresql
+  postgresql:
+    host: db.example.com
+    user: aeos
+    passwordSecretName: aeos-db-password
+```
+
+Then run `aeos install` as usual. The `--backend` CLI flag overrides the config value (e.g., `--backend etcd` for a temporary switch). See [PostgreSQL Storage Backend](/operations-guide/postgres-storage-backend) for the full setup, database requirements, and operational notes.
+
+## Local Development
+
+To run in local development mode with live-reload, install [Devspace](https://devspace.sh), clone and run:
+
+```bash
+# Clone the repo, move to the project.
+git clone https://github.com/pankajpatel-123/agentic-engineering-os.git
+cd agentic-engineering-os
+
+# Run with live-reload for local development.
+devspace dev
+```
+
+More details are in the [Local Development](../../developer-guide/local-development) developer guide. 
+
+## Deploying via Helm
+
+AEOS can be deployed using the Helm charts that are attached to all [releases](https://github.com/pankajpatel-123/agentic-engineering-os/releases/) and deployed to the [charts packages](https://github.com/orgs/mckinsey/packages?repo_name=agentic-engineering-os). By default the chart uses the latest images available on the release. This process, including the deployment of prerequisites can also be run via the `aeos install` command.
+
+Install prerequisites on your remote cluster:
+
+```bash
+# Install cert-manager
+helm repo add jetstack https://charts.jetstack.io --force-update  
+helm repo update
+helm upgrade --install cert-manager jetstack/cert-manager \
+  --namespace cert-manager \
+  --create-namespace \
+  --set crds.enabled=true
+
+# Install Gateway API CRDs
+kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.3.0/standard-install.yaml
+```
+
+Deploy the AEOS controller:
+
+```bash
+helm upgrade --install \
+  aeos-controller oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-controller \
+  --namespace aeos-system \
+  --create-namespace \
+  --set rbac.enable=true
+```
+
+In many cases, you will want to install the `aeos-api` and `aeos-dashboard` services as well. When running on a local cluster you may also want to install the `localhost-gateway`:
+
+```bash
+helm upgrade --install aeos-api oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-api
+helm upgrade --install aeos-dashboard oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-dashboard
+helm upgrade --install localhost-gateway oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/localhost-gateway
+```
+
+The `faeos` (Fast Agentic Runtime Kit) CLI can be built from source:
+
+```bash
+cd tools/faeos
+go build -o faeos ./cmd/faeos
+cp faeos /usr/local/bin
+faeos
+```
+
+Or installed via the [GitHub Releases](https://github.com/pankajpatel-123/agentic-engineering-os/releases)
+
+### Deploying from a Private Registry
+
+The chart can be configured to install containers hosted in any registry:
+
+```bash
+helm upgrade --install \
+  aeos-controller oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-controller \
+  --version 0.1.31 \
+  --namespace aeos-system \
+  --create-namespace \
+  --set controllerManager.container.image.repository=your-registry.com/aeos-controller \
+  --set controllerManager.container.image.tag=0.1.31 \
+  --set containerRegistry.enabled=true \
+  --set containerRegistry.server=your-registry.com \
+  --set containerRegistry.username=your_username \
+  --set containerRegistry.password=your_token \
+  --set rbac.enable=true
+
+helm upgrade --install \
+  aeos-completions oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-completions \
+  --version 0.1.31 \
+  --namespace aeos-system \
+  --set image.repository=your-registry.com/aeos-completions \
+  --set image.tag=0.1.31
+```
+
+If you need to transfer containers between registries, use the transfer script:
+
+```bash
+# Transfer from source registry to your target registry
+export SOURCE_DOCKER_REGISTRY=source-registry.com  
+export TARGET_DOCKER_REGISTRY=your-registry.com
+export TARGET_DOCKER_USERNAME=your_username
+export TARGET_DOCKER_TOKEN=your_token
+export VERSION=0.1.31
+./scripts/deploy/transfer-aeos-containers.sh
+```
+
+## Checking AEOS Version and Status
+
+Once deployed, you can check the running version:
+
+```bash
+# Via Helm
+helm list -n aeos-system
+
+# Via deployment labels  
+kubectl get deployment aeos-controller -n aeos-system \
+  -o jsonpath='{.metadata.labels.app\.kubernetes\.io/version}'
+```
+
+The AEOS CLI can be used to show the status of all running AEOS services and their versions, with the `aeos status` command.
+
+```bash
+# Check overall system status
+aeos status
+```
+
+## Pre-deployment checks
+
+From the repository root, run `python scripts/check-workload-images.py` with Helm and PyYAML installed. This checks default chart renders and the listed manifests against `scripts/workload-images.json`. Review each changed reference before updating that file. Check custom overrides separately. A matching release tag does not prove the identity of the published image.
+
+For an isolated scan of verified Greenfield renders, use a new private directory. Only use the generated registry data with its matching manifests. The validator checks exact image references before exporting. Do not use these registry settings for a repository-wide scan.
+
+```bash
+python scripts/check-workload-images.py --greenfield --export "$workdir/verified"
+(cd "$workdir/verified" && trivy config --config-data ./data ./manifests)
+```
+
+Pass `--trivy-report path/to/repository.json` to the image checker to compare repository registry alerts to the verified renders. It fails if an alert references an unknown workload or container. The raw scan uses Trivy’s own registry defaults. Keep its output for comparison.
+
+For a local GKE check, run the following from `infrastructure/providers/gcp` in a clean copy with Terraform 1.13.1. This uses mock providers, checks the generated node pool mode, and does not apply resources.
+
+```bash
+set -o pipefail
+terraform init -backend=false
+terraform test -filter=metadata.tftest.hcl -verbose -json | python3 ../../../scripts/check-gke-plan.py --test-events
+```
+
+For a GKE deployment, check the saved plan before applying it. From `infrastructure/providers/gcp`, run `terraform show -json tfplan | python ../../../scripts/check-gke-plan.py`. The check fails on missing pools, unknown metadata modes or any managed pool without `GKE_METADATA`. Keep the plan and JSON output private.
+
+Create the `aeos-samples` namespace before applying the standalone mock and simple-agent manifests. Chainsaw resolves `($namespace)` in its test fixtures.
+
+## Optional permissions
+
+The completions chart uses `otelDiscovery=false` by default. Enable it for per-namespace trace routing through `otel-environment-variables`. It grants a name-restricted Secret list permission in each watched namespace. Static OTLP configuration remains available.
+
+For Argo retries that delete pods under the API service account, enable `serviceAccount.allowWorkflowPodDeletion` on the API chart in a dedicated namespace.
+
+## Cluster Preparation for CI/CD Deployments
+
+Before using GitHub Actions to deploy AEOS to a cluster, platform administrators need to set up the required RBAC permissions.
+
+Cluster administrators install the controller, CRDs, admission webhooks, certificates and required RBAC separately. The controller chart no longer installs a CI ClusterRole. The controller deployment action requires a pre-authorized identity and cannot grant itself access.
+
+### Restricted defaults and feature opt-ins
+
+New Helm installations use the Greenfield permissions. Upgrade the controller binary and chart together. The API cannot manage Secrets or write ConfigMaps by default. The controller starts without Secret watches and completions has no Secret grants. The broker does not restart workloads and the dashboard does not seed marketplace sources. Review old RoleBindings, ClusterRoleBindings and retained Helm hook resources during upgrades. Applying narrower Roles does not revoke independently installed bindings.
+
+Add only the settings needed for each chart to your values file.
+
+| Feature | Chart | Setting |
+| --- | --- | --- |
+| Named model credentials | completions | Set `rbac.secretNames` to the required Secret names. Keep `rbac.allowAllSecrets` false. |
+| Secret dependency watches | controller | Set `rbac.watchSecrets: true` when resolving Secret references. This grants get, list and watch in each watched namespace. |
+| MCP client credential storage | controller | Enable watches and set `rbac.allowSecretWrites: true` for create and update. |
+| Secret management and OAuth | API | Set `serviceAccount.allowSecretManagement: true` only in a trusted namespace. |
+| Configuration and marketplace editing | API | Set `serviceAccount.allowConfigMapWrites: true` and keep the ConfigMap admission policy enabled. |
+| Automatic controller restarts | broker | Set `restartController.enabled: true` and check `restartController.namespace`. Otherwise restart dependent workloads manually when necessary. |
+| Marketplace seeding | dashboard | Supply `marketplaceSources` entries with a name, URL and optional namespace. The seed Job manages the named catalogue ConfigMap. |
+
+The separate `charts/aeos-access` chart renders no grants by default. For a Kustomize controller installation, render this chart in the controller namespace with `controllerSecretAccess=read` or `write` and set `AEOS_WATCH_SECRETS=true` in the manager deployment. Existing installations should review any old `aeos-controller-secrets` binding. Use the controller chart settings for Helm installations.
+
+### Workload deployments
+
+Create a dedicated workload namespace with the label `pod-security.kubernetes.io/enforce=restricted` first. The helper requires explicit consent to grant Helm writes. As an administrator, grant a trusted repository group deployment access in that namespace only. Verify that the OIDC group maps to the intended repository and that the workflow runs only from trusted refs.
+
+```bash
+bash scripts/deploy/bind-deployer-role.sh "pankajpatel-123/agentic-engineering-os" "aeos-workloads" --allow-helm-writes
+```
+
+Administrators must provision ConfigMaps, Services, service accounts and persistent volume claims separately. Disable creation of those resources in the workload chart. The deployer can only read them.
+
+The Role permits Helm release Secret storage and workload management. Treat the repository as trusted with every Secret and service account in that namespace. Keep privileged accounts and unrelated workloads elsewhere. Install charts that require RBAC or cluster resources through a separate administrator process.
+
+For upgrades, inventory ClusterRoleBindings referencing `aeos-deployer` before upgrading the controller. Have an administrator retire legacy bindings and any separately installed ClusterRole after verifying replacement access. The helper refuses to proceed when it finds its old cluster-wide binding. It never revokes existing access.
+
+## The AEOS Controller
+
+### Namespace access
+
+The standard Helm installation watches `aeos-system` and `default`. The controller and completions require explicit grants for Secrets. Check the optional API server separately. Use dedicated namespaces for sensitive workloads. Keep unrelated credentials outside the allowed set.
+
+Before installing or upgrading, create the intended namespaces and configure each chart. Replace the default list with the full set of trusted namespaces, including the controller namespace. Empty lists and wildcard entries are invalid when chart-managed RBAC is enabled.
+
+| Chart | Setting |
+| --- | --- |
+| Controller | `controllerManager.watchNamespaces` |
+| Shared completions executor | `watchNamespaces` |
+| Optional API server | `parameterNamespaces` |
+
+For an executor dedicated to one tenant, set `namespaceScopedDiscovery=true`. Its permissions and discovery stay in its own namespace. The Kustomize installation watches only its deployment namespace. Use Helm for multiple namespaces.
+
+Upgrade the controller and executor images with their charts. Inspect existing cluster bindings before upgrading, especially for standalone manifests that retain old resources. Remove obsolete grants through the deployment owner after verifying the new permissions. Check that the service accounts cannot read Secrets outside the configured namespaces. For chart-managed service accounts, use the actual service account namespace and a namespace outside the configured set in this check.
+
+```bash
+kubectl auth can-i get secrets --as=system:serviceaccount:aeos-system:aeos-controller -n unrelated
+```
+
+Expect `no`. Check the executor and optional API server identities as well. Service account impersonation is disabled by default in the controller chart. If queries use `spec.serviceAccount`, enable `rbac.impersonation.enabled` and restrict `rbac.impersonation.allowedServiceAccounts` to the required identities.
+
+### Private AWS access
+
+The EKS module uses a private API endpoint. Before upgrading, verify that administrators and CI runners have private network connectivity and DNS resolution for the cluster. A public hosted runner without a private route cannot reach it. The configuration uses EKS Auto Mode and disables the Terraform module's extra node security group. Review AWS-managed security groups and workload egress separately. If adding managed or self-managed node groups, provision appropriate security group rules first.
+
+### Setting Up Tenant Namespaces
+
+The `aeos-tenant` Helm chart provisions namespaces for AEOS workloads:
+
+```bash
+helm install aeos-tenant oci://ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-tenant \
+  -n tenant-1 \
+  --create-namespace \
+  --set serviceAccount.name=aeos-tenant \
+  --set memory.requireBroker=false
+```
+
+The chart refuses a fresh install into a namespace with no `aeos-broker` Service, because a tenant without a broker loses conversation history. This command provisions RBAC only, so it passes `memory.requireBroker=false` to skip that check. Drop the flag once you install `aeos-broker` into the same namespace â€” see [Tenant and Namespace Management](/operations-guide/tenant-namespace-management).
+
+This creates:
+- The namespace (if it doesn't exist)
+- The service account
+- An `aeos-tenant-role` with AEOS and Kubernetes permissions
+- A RoleBinding linking the service account to the role
+- Builtin tools (`terminate`, `noop`) for agent workflows
+
+Resource quotas and network policies are also available, documented in the chart. Queries then run under this service account via their `query.serviceAccount` field (subject to the impersonation setting above); omit it to use the controller's own identity.
+
+The [Tenant and Namespace Management](/operations-guide/tenant-namespace-management) guide is the canonical reference for multi-tenancy â€” CLI-based setup, cross-tenant access via RBAC, broker storage isolation, and the development workflow.

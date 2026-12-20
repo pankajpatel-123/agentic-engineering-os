@@ -1,0 +1,12 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-query-with-params
+spec:
+  input: What's your name?
+  parameters:
+    - name: your_name
+      value: "QueryAgent123"
+  target:
+    type: agent
+    name: test-agent

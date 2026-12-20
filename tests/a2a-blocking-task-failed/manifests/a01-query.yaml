@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: countdown-fail-query
+spec:
+  input: countdown from -5
+  target:
+    type: agent
+    name: countdown-agent

@@ -1,0 +1,20 @@
+# Exclude everything except what we need
+**/*
+
+# Include aeos module (required by faeos)
+!aeos/go.mod
+!aeos/go.sum
+!aeos/api/
+!aeos/internal/
+
+# Include faeos
+!tools/faeos/go.mod
+!tools/faeos/go.sum
+!tools/faeos/cmd/
+
+# Include aeos-cli
+!tools/aeos-cli/package.json
+!tools/aeos-cli/package-lock.json
+!tools/aeos-cli/tsconfig.json
+!tools/aeos-cli/src/
+!tools/aeos-cli/templates/

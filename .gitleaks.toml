@@ -1,0 +1,18 @@
+title = "Aeos Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aeos-api-secret-key"
+description = "Aeos API secret key"
+regex = '''sk-aeos-[A-Za-z0-9_-]{64}'''
+keywords = ["sk-aeos-"]
+tags = ["aeos", "api-key", "secret"]
+
+[allowlist]
+description = "Test fixtures contain intentional sample tokens used to exercise redaction or filtering logic; they are not real secrets."
+paths = [
+  '''aeos/internal/telemetry/redact/testdata/credential-redaction\.json''',
+  '''lib/aeos-sdk/gen_sdk/overlay/python/test_overlay/test_secret_client\.py''',
+]

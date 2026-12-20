@@ -1,0 +1,16 @@
+{{- $seen := dict }}
+{{- range $source := .Values.marketplaceReaders }}
+{{- if or (gt (len $source) 43) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $source)) (hasKey $seen $source) }}{{ fail "invalid or duplicate marketplace source" }}{{ end }}
+{{- $_ := set $seen $source true }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: marketplace-source-{{ $source }}-reader
+  namespace: {{ $.Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["marketplace-source-{{ $source }}-auth"]
+    verbs: ["get"]
+{{- end }}

@@ -1,0 +1,36 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: aeos-tools-template
+  annotations:
+    workflows.argoproj.io/title: "Aeos Tools"
+    workflows.argoproj.io/description: |
+      Aeos tools sample workflow template. 
+spec:
+  entrypoint: main
+  serviceAccountName: argo-workflow
+
+  templates:
+  - name: main
+    dag:
+      tasks:
+      - name: run-aeos-tools  
+        template: run-aeos-tools
+
+  - name: run-aeos-tools
+    metadata:
+      annotations:
+        workflows.argoproj.io/description: "Run Aeos tools"
+    script:
+      # Here we use the 'aeos-tools' image, which comes pre-installed with tools
+      # like the aeos cli, faeos, kubectl, etc.
+      image: ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-tools:latest
+      command: [bash]
+      source: |
+        # Use faeos (in-cluster config) to run a query against the default model.
+        faeos model default "hello world" --quiet > /tmp/result.txt
+    outputs:
+      parameters:
+      - name: result
+        valueFrom:
+          path: /tmp/result.txt

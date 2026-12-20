@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.app.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.app.name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ .Values.app.name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Values.app.name }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: true
+      securityContext:
+        {{- toYaml .Values.app.podSecurityContext | nindent 8 }}
+      containers:
+      - name: {{ .Values.app.name }}
+        image: "{{ .Values.app.image.repository }}:{{ .Values.app.image.tag | default .Chart.AppVersion }}"
+        imagePullPolicy: {{ .Values.app.image.pullPolicy }}
+        ports:
+        - name: http
+          containerPort: {{ .Values.app.config.port }}
+          protocol: TCP
+        env:
+        - name: NODE_ENV
+          value: {{ .Values.app.config.nodeEnv }}
+        - name: PORT
+          value: {{ .Values.app.config.port | quote }}
+        - name: HOSTNAME
+          value: {{ .Values.app.config.hostname }}
+        - name: AEOS_API_SERVICE_HOST
+          value: {{ .Values.app.config.aeosApiService.host | quote }}
+        - name: AEOS_API_SERVICE_PORT
+          value: {{ .Values.app.config.aeosApiService.port | quote }}
+        - name: AEOS_API_SERVICE_PROTOCOL
+          value: {{ .Values.app.config.aeosApiService.protocol | quote }}
+        {{- if .Values.app.env }}
+        {{- range .Values.app.env }}
+        - name: {{ .name }}
+          {{- if .value }}
+          value: {{ .value | quote }}
+          {{- else if .valueFrom }}
+          valueFrom:
+            {{- toYaml .valueFrom | nindent 12 }}
+          {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.app.envFrom }}
+        envFrom:
+          {{- toYaml .Values.app.envFrom | nindent 10 }}
+        {{- end }}
+        resources:
+          {{- toYaml .Values.app.resources | nindent 10 }}
+        securityContext:
+          {{- toYaml .Values.app.securityContext | nindent 10 }}
+        volumeMounts:
+          - name: runtime-tmp
+            mountPath: /tmp
+          - name: next-cache
+            mountPath: /app/.next/cache
+      volumes:
+        - name: runtime-tmp
+          emptyDir: {}
+        - name: next-cache
+          emptyDir: {}

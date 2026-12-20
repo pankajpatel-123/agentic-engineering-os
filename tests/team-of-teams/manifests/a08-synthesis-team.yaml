@@ -1,0 +1,11 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: synthesis-team
+spec:
+  strategy: sequential
+  members:
+    - type: agent
+      name: synthesizer
+    - type: agent
+      name: coordinator

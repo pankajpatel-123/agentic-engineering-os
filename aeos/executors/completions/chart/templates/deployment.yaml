@@ -1,0 +1,191 @@
+{{- if and .Values.redis.tls.enabled (ne .Values.taskManager.backend "redis") }}
+{{- fail "redis.tls.enabled requires taskManager.backend=redis (the CA is only consumed by the Redis task manager)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aeos-completions.fullname" . }}
+  namespace: {{ include "aeos-completions.namespace" . }}
+  labels:
+    app: aeos-completions
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: aeos-completions
+  template:
+    metadata:
+      labels:
+        app: aeos-completions
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.targetPort | quote }}
+        prometheus.io/path: /metrics
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "4"
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      serviceAccountName: {{ include "aeos-completions.serviceAccountName" . }}
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+      containers:
+        - name: completions
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--addr=:{{ .Values.targetPort }}"
+            - "--shutdown-timeout={{ .Values.gracefulShutdown.shutdownTimeoutSeconds }}s"
+          ports:
+            - containerPort: {{ .Values.targetPort }}
+              protocol: TCP
+          env:
+          - name: OTEL_SERVICE_NAME
+            value: "aeos-completions"
+          - name: AEOS_TELEMETRY_OTEL_DISCOVERY
+            value: {{ .Values.otelDiscovery | quote }}
+          {{- range $key, $value := .Values.env }}
+          - name: {{ $key }}
+            value: {{ $value | quote }}
+          {{- end }}
+          {{- if .Values.namespaceScopedDiscovery }}
+          - name: AEOS_DISCOVERY_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          {{- else }}
+          - name: AEOS_WATCH_NAMESPACES
+            value: {{ join "," .Values.watchNamespaces | quote }}
+          {{- end }}
+          {{- if .Values.customCACert.enabled }}
+          - name: SSL_CERT_FILE
+            value: "/etc/ssl/certs/custom-ca/{{ .Values.customCACert.key }}"
+          {{- end }}
+          {{- $modelUrlSecurity := .Values.modelUrlSecurity | default dict }}
+          {{- if dig "domainWhitelist" "enabled" false $modelUrlSecurity }}
+          - name: WHITELISTED_MODEL_DOMAINS
+            valueFrom:
+              configMapKeyRef:
+                name: {{ dig "configMapName" "" $modelUrlSecurity | default "model-url-security" }}
+                key: {{ dig "domainWhitelist" "key" "" $modelUrlSecurity | default "whitelisted-domains" }}
+                optional: true
+          {{- end }}
+          {{- if dig "privateIPAllowlist" "enabled" false $modelUrlSecurity }}
+          - name: ALLOWED_PRIVATE_IP_RANGES
+            valueFrom:
+              configMapKeyRef:
+                name: {{ dig "configMapName" "" $modelUrlSecurity | default "model-url-security" }}
+                key: {{ dig "privateIPAllowlist" "key" "" $modelUrlSecurity | default "allowed-private-ips" }}
+                optional: true
+          {{- end }}
+          {{- if eq .Values.taskManager.backend "redis" }}
+          - name: REDIS_URL
+            {{- if .Values.redis.urlSecretRef.name }}
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.redis.urlSecretRef.name }}
+                key: {{ .Values.redis.urlSecretRef.key | default "redis-url" }}
+            {{- else }}
+            value: {{ .Values.redis.url | quote }}
+            {{- end }}
+          {{- if .Values.redis.passwordSecretRef.name }}
+          - name: REDIS_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Values.redis.passwordSecretRef.name }}
+                key: {{ .Values.redis.passwordSecretRef.key | default "redis-password" }}
+          {{- end }}
+          {{- if gt (int .Values.redis.taskExpirySeconds) 0 }}
+          - name: REDIS_TASK_EXPIRY_SECONDS
+            value: {{ .Values.redis.taskExpirySeconds | quote }}
+          {{- end }}
+          {{- if .Values.redis.tls.enabled }}
+          - name: REDIS_TLS_CA_CERT_PATH
+            value: {{ printf "%s/%s" .Values.redis.tls.mountPath .Values.redis.tls.key | quote }}
+          {{- end }}
+          {{- end }}
+          envFrom:
+          - configMapRef:
+              name: otel-environment-variables
+              optional: true
+          - secretRef:
+              name: otel-environment-variables
+              optional: true
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: {{ .Values.targetPort }}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: {{ .Values.targetPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ .Values.gracefulShutdown.preStopSleepSeconds }}"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          {{- if or .Values.customCACert.enabled .Values.redis.tls.enabled .Values.extraVolumeMounts }}
+          volumeMounts:
+            {{- if .Values.customCACert.enabled }}
+            - name: custom-ca-cert
+              mountPath: /etc/ssl/certs/custom-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.redis.tls.enabled }}
+            - name: redis-ca-cert
+              mountPath: {{ .Values.redis.tls.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+      {{- if or .Values.customCACert.enabled .Values.redis.tls.enabled .Values.extraVolumes }}
+      volumes:
+        {{- if .Values.customCACert.enabled }}
+        - name: custom-ca-cert
+          secret:
+            secretName: {{ .Values.customCACert.secretName }}
+            items:
+              - key: {{ .Values.customCACert.key }}
+                path: {{ .Values.customCACert.key }}
+        {{- end }}
+        {{- if .Values.redis.tls.enabled }}
+        - name: redis-ca-cert
+          secret:
+            secretName: {{ required "redis.tls.secretName is required when redis.tls.enabled=true" .Values.redis.tls.secretName }}
+            items:
+              - key: {{ .Values.redis.tls.key }}
+                path: {{ .Values.redis.tls.key }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}

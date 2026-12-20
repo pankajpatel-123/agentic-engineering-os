@@ -1,0 +1,149 @@
+{{- if .Values.serviceAccount.create -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Values.serviceAccount.name }}-role
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+rules:
+  # Events for Helm releases. Secrets writes serve the MCP auth endpoints, which
+  # store OAuth tokens in spec.authorization.tokenSecretRef.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+  {{- if .Values.serviceAccount.allowSecretManagement }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  {{- end }}
+
+  # Read aeos-config-streaming, write export history and marketplace sources, and
+  # manage the configmaps backing Aeos configurations (/v1/configurations).
+  # Cannot be narrowed here - no label selector, and resourceNames cannot
+  # restrict create. Limited instead by the marker check in ConfigurationClient
+  # and, when enabled, configMapPolicy.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    {{- if .Values.serviceAccount.allowConfigMapWrites }}
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+    {{- else }}
+    verbs: ["get", "list"]
+    {{- end }}
+  # Permission to read services to get the address of the configured streaming service
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list"]
+  # Permission to read pods and pod logs for workflow log fetching, and to delete failed pods on workflow retry
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  {{- if .Values.serviceAccount.allowWorkflowPodDeletion }}
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+  {{- end }}
+  # Gateway API resources
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes", "gateways"]
+    verbs: ["get", "list"]
+  # Aeos resources.
+  # MCP auth endpoints use get/update on mcpservers to read
+  # status.authorization and stamp authorized-by/authorized-at annotations.
+  - apiGroups: ["aeos.pankajpatel-123.github.io"]
+    resources: ["models", "agents", "queries", "teams", "tools", "workflows", "aeostemplates", "mcpservers", "a2aservers", "memories", "a2atasks", "executionengines"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Aeos resource status subresources (for HITL approval)
+  - apiGroups: ["aeos.pankajpatel-123.github.io"]
+    resources: ["a2atasks/status"]
+    verbs: ["get", "patch", "update"]
+  # Argo Workflows resources
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows", "workflowtemplates", "cronworkflows", "clusterworkflowtemplates"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Values.serviceAccount.name }}-binding
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ .Values.serviceAccount.name }}-role
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Values.serviceAccount.name }}-cluster-role-{{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+rules:
+  # Read namespace metadata to validate the target namespace exists in
+  # GET /v1/context (so the dashboard can redirect on a stale namespace param).
+  # Namespaces are cluster-scoped, so this must be granted here rather than in
+  # the namespaced Role.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  # Cluster-scoped Aeos resources (singleton AeosConfig for global defaults)
+  - apiGroups: ["aeos.pankajpatel-123.github.io"]
+    resources: ["aeosconfigs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Marketplace-sources permission probe issues a SelfSubjectAccessReview
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["selfsubjectaccessreviews"]
+    verbs: ["create"]
+  {{- if .Values.impersonation.enabled }}
+  # User impersonation for SSO-authenticated requests (must be cluster-scoped)
+  - apiGroups: [""]
+    resources: ["users", "groups"]
+    verbs: ["impersonate"]
+  {{- end }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Values.serviceAccount.name }}-cluster-binding-{{ .Release.Namespace }}
+  annotations:
+    {{- with .Values.global.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: {{ .Values.serviceAccount.name }}-cluster-role-{{ .Release.Namespace }}
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}

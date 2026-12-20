@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Tool
+metadata:
+  name: invalid-tool-missing-schema
+spec:
+  type: http
+  # Missing required 'inputSchema' field - should fail admission
+  http:
+    url: https://example.com

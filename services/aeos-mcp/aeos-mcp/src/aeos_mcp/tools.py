@@ -1,0 +1,236 @@
+"""MCP Tools for Aeos operations."""
+
+import os
+import logging
+import asyncio
+from typing import Annotated, List, Dict, Any, Optional
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError, NotFoundError, ValidationError
+from pydantic import BaseModel
+from aeos_sdk.client import with_aeos_client
+from aeos_sdk.models.query_v1alpha1 import QueryV1alpha1
+from aeos_sdk.models.query_v1alpha1_spec import QueryV1alpha1Spec
+
+logger = logging.getLogger(__name__)
+
+# AEOS SDK version
+VERSION = "v1alpha1"
+
+# Default namespace from environment variable
+DEFAULT_NAMESPACE = os.getenv("AEOS_MCP_DEFAULT_NAMESPACE", "default")
+
+
+class Agent(BaseModel):
+    """Agent response model."""
+    name: str
+    namespace: str
+    description: Optional[str] = None
+    model_ref: Optional[str] = None
+    prompt: Optional[str] = None
+    status: Optional[str] = None
+
+
+class QueryTarget(BaseModel):
+    """Query target model."""
+    name: str
+    type: str  # "agent", "team", "model", "tool"
+
+
+class QueryCreate(BaseModel):
+    """Query creation model."""
+    name: str
+    input: str
+    namespace: str = DEFAULT_NAMESPACE
+    target: Optional[QueryTarget] = None
+    selector: Optional[Dict[str, Any]] = None
+
+
+
+
+async def list_agents_sdk(namespace: str = DEFAULT_NAMESPACE) -> List[Agent]:
+    """List all agents in a namespace using aeos-sdk."""
+    try:
+        async with with_aeos_client(namespace, VERSION) as aeos_client:
+            agents = await aeos_client.agents.a_list()
+
+            agent_list = []
+            for agent in agents:
+                agent_dict = agent.to_dict()
+                metadata = agent_dict.get("metadata", {})
+                spec = agent_dict.get("spec", {})
+                status = agent_dict.get("status", {})
+
+                # Extract model ref name if exists, otherwise use "default"
+                model_ref = "default"
+                if spec.get("modelRef"):
+                    model_ref = spec["modelRef"].get("name")
+
+                agent_list.append(Agent(
+                    name=metadata.get("name", ""),
+                    namespace=metadata.get("namespace", ""),
+                    description=spec.get("description"),
+                    model_ref=model_ref,
+                    prompt=spec.get("prompt"),
+                    status=status.get("phase")
+                ))
+
+            return agent_list
+    except Exception as e:
+        logger.error(f"Failed to list agents in namespace '{namespace}': {e}")
+        raise ToolError(f"Could not list agents in namespace '{namespace}': {str(e)}") from e
+
+
+async def create_query_sdk(query: QueryCreate) -> Dict[str, Any]:
+    """Create a query using aeos-sdk."""
+    if not query.input.strip():
+        raise ValidationError("Query input cannot be empty")
+
+    try:
+        async with with_aeos_client(query.namespace, VERSION) as aeos_client:
+            spec: Dict[str, Any] = {"input": query.input}
+
+            # Add target if specified
+            if query.target:
+                spec["target"] = {"type": query.target.type, "name": query.target.name}
+
+            # Add selector if specified
+            if query.selector:
+                spec["selector"] = query.selector
+
+            # Create the QueryV1alpha1 object
+            query_resource = QueryV1alpha1(
+                metadata={"name": query.name, "namespace": query.namespace},
+                spec=QueryV1alpha1Spec(**spec)
+            )
+
+            created = await aeos_client.queries.a_create(query_resource)
+            return created.to_dict()
+    except Exception as e:
+        logger.error(f"Failed to create query '{query.name}': {e}")
+        raise ToolError(f"Could not create query '{query.name}': {str(e)}") from e
+
+
+async def get_query_sdk(name: str, namespace: str = DEFAULT_NAMESPACE) -> Dict[str, Any]:
+    """Get query status and results using aeos-sdk."""
+    try:
+        async with with_aeos_client(namespace, VERSION) as aeos_client:
+            result = await aeos_client.queries.a_get(name)
+            return result.to_dict()
+    except Exception as e:
+        if "not found" in str(e).lower():
+            raise NotFoundError(f"Query '{name}' not found in namespace '{namespace}'") from e
+        logger.error(f"Failed to get query '{name}': {e}")
+        raise ToolError(f"Could not retrieve query '{name}': {str(e)}") from e
+
+
+async def wait_for_query_completion_sdk(
+    name: str,
+    namespace: str = DEFAULT_NAMESPACE,
+    timeout_seconds: int = 300,
+    poll_interval: float = 2.0
+) -> Dict[str, Any]:
+    """Wait for query to complete and return final status with results."""
+    start_time = asyncio.get_event_loop().time()
+
+    while True:
+        current_time = asyncio.get_event_loop().time()
+        if current_time - start_time > timeout_seconds:
+            raise ToolError(f"Query '{name}' timed out after {timeout_seconds} seconds")
+
+        query_result = await get_query_sdk(name, namespace)
+        status = query_result.get("status", {})
+        phase = status.get("phase", "pending")
+
+        logger.info(f"Query {name} status: {phase}")
+
+        # Terminal phases
+        if phase in ["done", "error", "cancelled", "canceled"]:
+            return {
+                "name": name,
+                "namespace": namespace,
+                "phase": phase,
+                "status": status,
+                "response": status.get("response") or {},
+                "tokenUsage": status.get("tokenUsage", {}),
+                "success": phase == "done"
+            }
+
+        # Wait before next poll
+        await asyncio.sleep(poll_interval)
+
+
+def register_tools(mcp: FastMCP):
+    """Register all MCP tools."""
+
+    @mcp.tool
+    async def list_agents(
+        namespace: Annotated[str, "Kubernetes namespace to list agents from"] = DEFAULT_NAMESPACE
+    ) -> List[Dict[str, Any]]:
+        """List all agents in the specified namespace.
+
+        Returns a list of agents with their basic information including name, description,
+        model reference, and status.
+        """
+        agents = await list_agents_sdk(namespace)
+        return [agent.model_dump() for agent in agents]
+
+    @mcp.tool
+    async def query_agent(
+        agent: Annotated[str, "Name of the agent to query"],
+        input: Annotated[str, "The question or instruction to send to the agent"],
+        namespace: Annotated[str, "Kubernetes namespace containing the agent"] = DEFAULT_NAMESPACE
+    ) -> Dict[str, Any]:
+        """Send a question to a specific agent and get the response.
+
+        This creates a Query resource targeting the specified agent, waits for completion,
+        and returns the agent's response.
+        """
+        import uuid
+
+        if not agent.strip():
+            raise ValidationError("Agent name cannot be empty")
+        if not input.strip():
+            raise ValidationError("Query input cannot be empty")
+
+        # Generate a unique query name
+        query_name = f"query-{agent}-{str(uuid.uuid4())[:8]}"
+
+        # Create single agent target
+        target = QueryTarget(type="agent", name=agent)
+
+        # Create the query
+        query_data = QueryCreate(
+            name=query_name,
+            input=input,
+            namespace=namespace,
+            target=target
+        )
+
+        # Raw query input is verbose-only; default level names the agent (see logging contract).
+        logger.info(f"Querying agent '{agent}'")
+        logger.debug(f"Agent '{agent}' query input: {input}")
+        await create_query_sdk(query_data)
+
+        # Wait for completion with default timeout (5 minutes)
+        result = await wait_for_query_completion_sdk(
+            query_name, namespace, timeout_seconds=300
+        )
+
+        if result["phase"] == "error":
+            conditions = result["status"].get("conditions") or []
+            error_message = result["response"].get("content") or next(
+                (c["message"] for c in conditions if c.get("message")), "Unknown error"
+            )
+            raise ToolError(f"Agent '{agent}' query failed: {error_message}")
+
+        # Extract the response content for simpler return
+        response_content = result["response"].get("content", "")
+
+        return {
+            "success": result["success"],
+            "phase": result["phase"],
+            "response": response_content,
+            "agent": agent,
+            "namespace": namespace,
+            "query_name": query_name
+        }

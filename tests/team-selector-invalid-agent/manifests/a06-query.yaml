@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-invalid-selector-query
+spec:
+  input: Help me with a task
+  target:
+    type: team
+    name: test-selector-team

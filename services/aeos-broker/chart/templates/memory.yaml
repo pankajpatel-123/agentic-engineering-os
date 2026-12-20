@@ -1,0 +1,33 @@
+{{- if .Values.memory.createMemoryCRD }}
+{{- $memoryName := include "aeos-broker.fullname" . }}
+{{- if .Values.memory.setAsDefault }}
+{{- $memoryName = "default" }}
+{{- end }}
+{{- $existing := lookup "aeos.pankajpatel-123.github.io/v1alpha1" "Memory" .Release.Namespace $memoryName }}
+{{- $ownedByThisRelease := true }}
+{{- if $existing }}
+{{- $releaseName := dig "metadata" "annotations" "meta.helm.sh/release-name" "" $existing }}
+{{- $releaseNamespace := dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $existing }}
+{{- /* All three fields, because Helm's own checkOwnership requires all three:
+       matching on the annotations alone would render the Memory for an object
+       Helm then refuses to adopt, failing the install with the very
+       "invalid ownership metadata" error this guard exists to avoid. */}}
+{{- $managedBy := dig "metadata" "labels" "app.kubernetes.io/managed-by" "" $existing }}
+{{- $ownedByThisRelease = and (eq $releaseName .Release.Name) (eq $releaseNamespace .Release.Namespace) (eq $managedBy "Helm") }}
+{{- end }}
+{{- if or (not $existing) $ownedByThisRelease }}
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Memory
+metadata:
+  name: {{ $memoryName }}
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: {{ include "aeos-broker.fullname" . }}
+        namespace: {{ .Release.Namespace }}
+        port: http
+{{- end }}
+{{- end }}

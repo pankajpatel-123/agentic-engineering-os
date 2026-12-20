@@ -1,0 +1,53 @@
+{
+  "aeos/dist/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-controller:0.3.0-rc"
+  ],
+  "aeos/executors/completions/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-completions:0.3.0-rc"
+  ],
+  "charts/aeos-dex-dev": [
+    "ghcr.io/dexidp/dex:v2.45.1@sha256:8499afd690c437f52301efd2b05b2455da5bd2dfc20332cd697dc9937f808462"
+  ],
+  "samples/mocks/mock-llm.yaml": [
+    "ghcr.io/dwmkerr/mock-llm:0.1.28@sha256:1ec9b5f5ff2e1ad5888bcb4ae45e9c34e2bf9ed4d49387c5d4d38139716367c2"
+  ],
+  "services/aeos-api/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-api:0.3.0-rc"
+  ],
+  "services/aeos-broker/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-broker:0.3.0-rc"
+  ],
+  "services/aeos-dashboard/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-dashboard:0.3.0-rc"
+  ],
+  "services/aeos-landing-page/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-landing-page:0.1.0"
+  ],
+  "services/aeos-mcp/chart": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-mcp:0.3.0-rc"
+  ],
+  "tests/agent-default-model/manifests/a00-mock-openai.yaml": [
+    "ghcr.io/dwmkerr/mock-llm:0.1.28@sha256:1ec9b5f5ff2e1ad5888bcb4ae45e9c34e2bf9ed4d49387c5d4d38139716367c2"
+  ],
+  "tests/dashboard-runtime-argo-url/manifests/a00-probe.yaml": [
+    "docker.io/curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b"
+  ],
+  "tests/dashboard-runtime-basepath/manifests/a00-probe.yaml": [
+    "docker.io/curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b"
+  ],
+  "tests/jq-filter-test/manifests/a00-mock-server.yaml": [
+    "docker.io/mockserver/mockserver:5.15.0@sha256:0f9ef78c94894ac3e70135d156193b25e23872575d58e2228344964273b4af6b"
+  ],
+  "tests/shared/mock-geocoding-api.yaml": [
+    "docker.io/mockserver/mockserver:5.15.0@sha256:0f9ef78c94894ac3e70135d156193b25e23872575d58e2228344964273b4af6b"
+  ],
+  "tests/shared/mock-weather-api.yaml": [
+    "docker.io/mockserver/mockserver:5.15.0@sha256:0f9ef78c94894ac3e70135d156193b25e23872575d58e2228344964273b4af6b"
+  ],
+  "tests/weather-chicago/manifests/a00-mock-server.yaml": [
+    "docker.io/mockserver/mockserver:5.15.0@sha256:0f9ef78c94894ac3e70135d156193b25e23872575d58e2228344964273b4af6b"
+  ],
+  "tools/codex-personal/cluster.yaml": [
+    "ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-api:0.3.0-rc"
+  ]
+}

@@ -1,0 +1,26 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Workflow
+metadata:
+  name: aeos-query-bad-params-nonjson
+spec:
+  entrypoint: main
+  serviceAccountName: argo-workflow
+  templates:
+    - name: main
+      steps:
+        - - name: run
+            templateRef:
+              name: aeos-query
+              template: query
+            continueOn:
+              failed: true
+            arguments:
+              parameters:
+                - name: target
+                  value: "agent/weather"
+                - name: input
+                  value: "What is the weather?"
+                - name: timeout
+                  value: "2m"
+                - name: parameters
+                  value: "not-json"

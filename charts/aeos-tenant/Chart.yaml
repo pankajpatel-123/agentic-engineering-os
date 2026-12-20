@@ -1,0 +1,18 @@
+apiVersion: v2
+name: aeos-tenant
+description: >-
+  Helm chart for provisioning Aeos tenant namespaces and service accounts with
+  RBAC
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+keywords:
+  - aeos
+  - tenant
+  - rbac
+  - multi-tenancy
+maintainers:
+  - name: Aeos Team
+home: https://github.com/pankajpatel-123/agentic-engineering-os
+sources:
+  - https://github.com/pankajpatel-123/agentic-engineering-os

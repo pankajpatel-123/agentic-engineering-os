@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: invalid-query-invalid-target-type
+spec:
+  input: "Test query with invalid target type"
+  target:
+    type: invalid  # Unsupported target type - should fail admission
+    name: test-target

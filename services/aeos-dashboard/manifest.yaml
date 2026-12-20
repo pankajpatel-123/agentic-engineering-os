@@ -1,0 +1,15 @@
+name: aeos-dashboard
+description: Simple dashboard for managing and monitoring AEOS layer
+supports:
+  - dev
+  - install
+  - uninstall
+  - build-test
+post-install-instructions: |
+  Check the dashboard routes with:
+  - make status
+commands:
+  install:
+    - make aeos-dashboard-install
+  dev:
+    - make aeos-dashboard-dev

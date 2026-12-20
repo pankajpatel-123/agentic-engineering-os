@@ -1,0 +1,146 @@
+import {vi} from 'vitest';
+import {Buffer} from 'buffer';
+import type {AeosService} from '../types/aeosService.js';
+
+type MockFn = ReturnType<typeof vi.fn>;
+
+const mockFind = vi.fn() as MockFn;
+
+vi.mock('find-process', () => ({
+  default: mockFind,
+}));
+
+const mockSpawn = vi.fn() as MockFn;
+const mockChildProcess = {
+  spawn: mockSpawn,
+};
+
+vi.mock('child_process', () => ({
+  ...mockChildProcess,
+  spawn: mockSpawn,
+}));
+
+const {AeosServiceProxy} = await import('./aeosServiceProxy.js');
+
+describe('AeosServiceProxy', () => {
+  const mockService: AeosService = {
+    name: 'test-service',
+    helmReleaseName: 'test-service',
+    description: 'Test service',
+    k8sServiceName: 'test-service-k8s',
+    k8sServicePort: 8080,
+    namespace: 'default',
+    enabled: true,
+    category: 'test',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  describe('port-forward reuse', () => {
+    it('creates new port-forward when reuse is disabled', async () => {
+      const proxy = new AeosServiceProxy(mockService, 3000, false);
+
+      const mockProcess = {
+        stdout: {on: vi.fn() as MockFn},
+        stderr: {on: vi.fn() as MockFn},
+        on: vi.fn() as MockFn,
+        kill: vi.fn() as MockFn,
+      };
+
+      mockSpawn.mockReturnValue(mockProcess);
+
+      setTimeout(() => {
+        const stdoutCallback = mockProcess.stdout.on.mock.calls.find(
+          (call: any) => call[0] === 'data'
+        )?.[1];
+        if (stdoutCallback) {
+          stdoutCallback(Buffer.from('Forwarding from 127.0.0.1:3000'));
+        }
+      }, 10);
+
+      const url = await proxy.start();
+
+      expect(url).toBe('http://localhost:3000');
+      expect(mockFind).not.toHaveBeenCalled();
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'kubectl',
+        [
+          'port-forward',
+          'service/test-service-k8s',
+          '3000:8080',
+          '--namespace',
+          'default',
+        ],
+        expect.any(Object)
+      );
+    });
+
+    it('reuses existing kubectl port-forward when reuse is enabled', async () => {
+      mockFind.mockResolvedValue([
+        {
+          pid: 12345,
+          name: 'kubectl',
+          cmd: 'kubectl port-forward service/test-service-k8s 3000:8080',
+        },
+      ]);
+
+      const proxy = new AeosServiceProxy(mockService, 3000, true);
+      const url = await proxy.start();
+
+      expect(url).toBe('http://localhost:3000');
+      expect(mockFind).toHaveBeenCalledWith('port', 3000);
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it('creates new port-forward when port is not in use', async () => {
+      mockFind.mockResolvedValue([]);
+
+      const proxy = new AeosServiceProxy(mockService, 3000, true);
+
+      const mockProcess = {
+        stdout: {on: vi.fn() as MockFn},
+        stderr: {on: vi.fn() as MockFn},
+        on: vi.fn() as MockFn,
+        kill: vi.fn() as MockFn,
+      };
+
+      mockSpawn.mockReturnValue(mockProcess);
+
+      setTimeout(() => {
+        const stdoutCallback = mockProcess.stdout.on.mock.calls.find(
+          (call: any) => call[0] === 'data'
+        )?.[1];
+        if (stdoutCallback) {
+          stdoutCallback(Buffer.from('Forwarding from 127.0.0.1:3000'));
+        }
+      }, 10);
+
+      const url = await proxy.start();
+
+      expect(url).toBe('http://localhost:3000');
+      expect(mockFind).toHaveBeenCalledWith('port', 3000);
+      expect(mockSpawn).toHaveBeenCalled();
+    });
+
+    it('throws error when port is in use by non-kubectl process', async () => {
+      mockFind.mockResolvedValue([
+        {
+          pid: 54321,
+          name: 'node',
+          cmd: 'node server.js',
+        },
+      ]);
+
+      const proxy = new AeosServiceProxy(mockService, 3000, true);
+
+      await expect(proxy.start()).rejects.toThrow(
+        'test-service port forward failed: port 3000 is already in use by node (PID: 54321)'
+      );
+
+      expect(mockFind).toHaveBeenCalledWith('port', 3000);
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+  });
+});

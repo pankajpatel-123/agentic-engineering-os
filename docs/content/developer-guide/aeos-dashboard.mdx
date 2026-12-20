@@ -1,0 +1,60 @@
+# AEOS Engineering Console
+
+Guidelines for customizing AEOS dashboard display through resource annotations.
+
+## Resource Icons
+
+Customize dashboard icons using the `aeos.pankajpatel-123.github.io/dashboard-icon` annotation for A2A servers, agents, MCP servers, and tools:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: weather-agent
+  annotations:
+    aeos.pankajpatel-123.github.io/dashboard-icon: "https://example.com/icon.svg"
+spec:
+  description: "Weather forecasting agent"
+```
+
+Icons can be external, data URIs, or if running in the dashboard, local icons:
+
+```bash
+# Example external URI:
+https://example.com/icon.svg
+
+# Or data URI:
+data:image/svg+xml;base64,...
+
+# Bundled icon, only available when running in the dashboard:
+/icons/aws.png
+```
+
+Available bundled icons:
+
+| Icon | Dashboard Icon Address |
+|------|----------------------|
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/ai-foundry.png" width="24" height="24" alt="AI Foundry" /> | `/icons/ai-foundry.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/aws.png" width="24" height="24" alt="AWS" /> | `/icons/aws.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/azure.png" width="24" height="24" alt="Azure" /> | `/icons/azure.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/claude.png" width="24" height="24" alt="Claude" /> | `/icons/claude.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/cohere.png" width="24" height="24" alt="Cohere" /> | `/icons/cohere.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/gcp.png" width="24" height="24" alt="GCP" /> | `/icons/gcp.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/gemini.png" width="24" height="24" alt="Gemini" /> | `/icons/gemini.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/github.png" width="24" height="24" alt="GitHub" /> | `/icons/github.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/meta.png" width="24" height="24" alt="Meta" /> | `/icons/meta.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/python.svg" width="24" height="24" alt="Python" /> | `/icons/python.svg` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/openai-white.png" width="24" height="24" alt="OpenAI" /> | `/icons/openai-white.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/openai-blue.png" width="24" height="24" alt="OpenAI (blue)" /> | `/icons/openai-blue.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/perplexity.png" width="24" height="24" alt="Perplexity" /> | `/icons/perplexity.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/quantumblack.png" width="24" height="24" alt="QuantumBlack" /> | `/icons/quantumblack.png` |
+| <img src="https://raw.githubusercontent.com/pankajpatel-123/agentic-engineering-os/main/services/aeos-dashboard/aeos-dashboard/public/icons/salesforce.png" width="24" height="24" alt="Salesforce" /> | `/icons/salesforce.png` |
+
+## Resource Annotations
+
+| Resource | Annotation | Purpose | Example |
+|----------|------------|---------|---------|
+| Agent | `aeos.pankajpatel-123.github.io/dashboard-icon` | Custom icon URI | `/icons/weather.svg` |
+| Tool | `aeos.pankajpatel-123.github.io/dashboard-icon` | Custom icon URI | `/icons/database.svg` |
+| A2AServer | `aeos.pankajpatel-123.github.io/dashboard-icon` | Inherits to generated agents | `/icons/service.svg` |
+| MCPServer | `aeos.pankajpatel-123.github.io/dashboard-icon` | Inherits to generated tools | `/icons/mcp.svg` |

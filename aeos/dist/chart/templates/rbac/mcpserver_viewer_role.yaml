@@ -1,0 +1,23 @@
+{{- if .Values.rbac.enable }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: mcpserver-viewer-role
+rules:
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - mcpservers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - mcpservers/status
+  verbs:
+  - get
+{{- end -}}

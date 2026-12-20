@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aeos-broker
+description: Simple in-cluster ephemeral memory for AEOS
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  aeos.pankajpatel-123.github.io/service: aeos-broker
+  aeos.pankajpatel-123.github.io/resources: service

@@ -1,0 +1,27 @@
+{{- if .Values.certManager.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: aeos-apiserver-selfsigned-issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: aeos-apiserver-serving-cert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+spec:
+  dnsNames:
+    - aeos-apiserver.{{ .Release.Namespace }}.svc
+    - aeos-apiserver.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: aeos-apiserver-selfsigned-issuer
+  secretName: aeos-apiserver-tls
+{{- end }}

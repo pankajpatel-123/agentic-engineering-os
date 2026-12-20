@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    control-plane: aeos-controller
+    app.kubernetes.io/name: aeos
+    app.kubernetes.io/managed-by: kustomize
+  name: aeos
+  namespace: system
+spec:
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: 8443
+  selector:
+    control-plane: aeos-controller
+    app.kubernetes.io/name: aeos

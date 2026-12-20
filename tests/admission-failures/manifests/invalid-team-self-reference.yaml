@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: invalid-team-self-reference
+spec:
+  strategy: sequential
+  members:
+  - type: team
+    name: invalid-team-self-reference  # Team cannot reference itself - should fail admission

@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: sequential-team-query
+spec:
+  input: "Analyze the impact of artificial intelligence on modern business operations"
+  target:
+    type: team
+    name: sequential-research-team

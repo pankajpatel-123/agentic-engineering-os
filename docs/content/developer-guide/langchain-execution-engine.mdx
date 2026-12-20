@@ -1,0 +1,74 @@
+---
+title: LangChain Execution Engine
+description: LangChain-based execution engine for processing agent queries with optional RAG support via the A2A protocol
+---
+
+# LangChain Execution Engine
+
+The LangChain execution engine has moved to the [AEOS Marketplace](https://github.com/mckinsey/agents-at-scale-marketplace/tree/main/services/executor-langchain).
+
+## Installation
+
+Install from the marketplace:
+
+```bash
+aeos marketplace install executor-langchain
+```
+
+Or deploy with DevSpace as a dependency:
+
+```yaml
+dependencies:
+  executor-langchain:
+    git: https://github.com/mckinsey/agents-at-scale-marketplace
+    subPath: services/executor-langchain
+```
+
+## Features
+
+- A2A protocol for engine communication
+- LangChain framework integration
+- Optional RAG (Retrieval-Augmented Generation) support via agent labels
+- Compatible with all Model providers (Azure OpenAI, OpenAI)
+
+## ExecutionEngine Resource
+
+The LangChain executor registers as an ExecutionEngine with A2A protocol:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1prealpha1
+kind: ExecutionEngine
+metadata:
+  name: executor-langchain
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: executor-langchain
+        port: "8000"
+  description: "LangChain Executor - A2A server with RAG support"
+```
+
+## RAG Support
+
+Enable RAG for an agent by adding the label:
+
+```yaml
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: my-agent
+  labels:
+    langchain: rag
+spec:
+  executionEngine:
+    name: executor-langchain
+  prompt: |
+    You are an expert Python developer assistant with deep knowledge of the codebase.
+```
+
+## Next Steps
+
+- [AEOS Marketplace](https://github.com/mckinsey/agents-at-scale-marketplace) - Browse available services
+- [AEOS Broker](/developer-guide/services/aeos-broker) - Memory storage with streaming
+- [AEOS API](/developer-guide/services/aeos-api) - REST API including A2A Gateway

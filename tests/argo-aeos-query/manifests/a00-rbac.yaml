@@ -1,0 +1,21 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argo-aeos-query-role
+rules:
+- apiGroups: ["aeos.pankajpatel-123.github.io"]
+  resources: ["queries"]
+  verbs: ["get", "list", "watch", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argo-aeos-query-rolebinding
+subjects:
+- kind: ServiceAccount
+  name: argo-workflow
+  namespace: ($namespace)
+roleRef:
+  kind: Role
+  name: argo-aeos-query-role
+  apiGroup: rbac.authorization.k8s.io

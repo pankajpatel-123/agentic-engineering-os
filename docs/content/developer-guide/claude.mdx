@@ -1,0 +1,57 @@
+# AEOS Claude Code Marketplace
+
+The AEOS project contains a Claude Code agents/skills, which can be installed locally or via Claude Code Marketplace
+
+Claude Code plugin for working with [AEOS](https://github.com/pankajpatel-123/agentic-engineering-os).
+
+![AEOS Analysis Screenshot](./images/aeos-analysis-claude-code-screenshot.png)
+
+Note: these skills are largely designed for agents running in sandboxes, with access to `kind` to run clusters.
+
+## Quickstart
+
+Open Claude, choose `/Plugin` to interactively add the marketplace `pankajpatel-123/agentic-engineering-os`, or:
+
+```bash
+claude plugin marketplace add pankajpatel-123/agentic-engineering-os
+claude plugin install aeos@agentic-engineering-os
+```
+
+For local development or fork:
+
+```bash
+# Change the path on 'add' to your path.
+claude plugin marketplace add ./
+claude plugin install aeos@agentic-engineering-os
+```
+
+## Plugin: aeos
+
+**Examples**
+
+> Use the 'aeos researcher' agent to discover how the MCP Asynchronous Task protocol works, this was only released in November 2025 so you will have to do a lot of exploration
+
+> Use the 'aeos security patcher' agent to fix security vulnerabilities: "Fix CVE-2025-55183 in AEOS" or "The current version of golang has a vulnerability, fix it in aeos"
+
+### Skills
+
+| Skill | Description |
+|-------|-------------|
+| **chainsaw** | Run and write Chainsaw e2e tests with mock-llm |
+| **dashboard** | Test AEOS Engineering Console UI with Playwright |
+| **setup** | Set up and install AEOS from source |
+| **analysis** | Analyze the AEOS codebase |
+| **research** | Research technical solutions with web search and GitHub repo analysis |
+| **architecture** | AEOS architecture and design patterns |
+| **vulnerability-fixer** | Fix security vulnerabilities by researching CVEs and applying patches |
+
+### Agents
+
+| Agent | Description |
+|-------|-------------|
+| **researcher** | Research technical solutions with evidence gathering |
+| **aeos-architect** | Design AEOS architecture and CRDs |
+| **aeos-prototyper** | Build prototypes and proof-of-concepts |
+| **aeos-protocol-orchestrator** | Orchestrate protocol implementations |
+| **aeos-issues** | Manage GitHub issues |
+| **aeos-security-patcher** | Fix security vulnerabilities with CVE research and patching |

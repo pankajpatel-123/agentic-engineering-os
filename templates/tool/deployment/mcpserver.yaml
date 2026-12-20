@@ -1,0 +1,12 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: MCPServer
+metadata:
+  name: tool
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: tool
+  transport: http
+  timeout: 30s
+  description: "Tool service MCP server"

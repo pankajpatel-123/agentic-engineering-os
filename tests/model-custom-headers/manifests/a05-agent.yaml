@@ -1,0 +1,8 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: headers-test-agent
+spec:
+  prompt: You are a helpful assistant testing custom HTTP headers. Respond concisely.
+  modelRef:
+    name: test-model-custom-headers

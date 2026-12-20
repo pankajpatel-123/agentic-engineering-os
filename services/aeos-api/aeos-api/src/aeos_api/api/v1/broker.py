@@ -1,0 +1,517 @@
+"""Broker API endpoints for real-time streaming of traces, messages, and chunks."""
+import asyncio
+import json
+import logging
+import os
+import re
+from urllib.parse import quote, urlencode
+
+import httpx
+from aeos_sdk.client import with_aeos_client
+from aeos_sdk.impersonation import ImpersonationConfig
+from aeos_sdk.k8s import get_context
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from kubernetes_asyncio import client as k8s_client
+from kubernetes_asyncio import watch as k8s_watch
+from kubernetes_asyncio.client.rest import ApiException
+
+from ...auth.dependencies import get_impersonation_config
+from ...constants.query_param_descriptions import NAMESPACE_DESCRIPTION
+from ...constants.query_phases import QUERY_PHASE_ERROR, TERMINAL_QUERY_PHASES
+from ...core.constants import GROUP
+from ...utils.memory_client import get_all_memory_resources, get_memory_service_address
+from ...utils.query_watch import query_error_message
+from ...utils.streaming import StreamingErrorResponse
+from ...utils.url_validation import (
+    build_safe_url,
+    validate_and_build_url,
+    validate_path_segment,
+)
+from .client_utils import get_impersonating_api_client
+
+logger = logging.getLogger(__name__)
+_impersonation_dependency = Depends(get_impersonation_config)
+
+router = APIRouter(prefix="/broker", tags=["broker"])
+
+VERSION = "v1alpha1"
+BROKER_CONNECT_TIMEOUT = float(os.getenv('BROKER_CONNECT_TIMEOUT', '10.0'))
+BROKER_CHUNK_IDLE_TIMEOUT_SECONDS = float(os.getenv('BROKER_CHUNK_IDLE_TIMEOUT_SECONDS', '330'))
+CHUNK_TERMINAL_GRACE_SECONDS = 3.0
+QUERY_WATCH_TIMEOUT_SECONDS = 300
+
+SSE_DONE_LINE = "data: [DONE]"
+SSE_DONE_EVENT = f"{SSE_DONE_LINE}\n\n"
+
+# Query parameter descriptions
+DESC_MEMORY = "Memory resource name"
+DESC_CURSOR = "Cursor for pagination"
+DESC_CURSOR_STREAM = "Cursor for pagination/streaming"
+
+sse_headers = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+}
+
+
+async def get_broker_url(memory_name: str, impersonation: ImpersonationConfig | None = None) -> str | None:
+    """Get the broker URL from a Memory resource."""
+    try:
+        async with with_aeos_client(None, VERSION, impersonation=impersonation) as client:
+            memory_dicts = await get_all_memory_resources(client, memory_name)
+            if not memory_dicts:
+                logger.warning("No memory resource found for requested name")
+                return None
+            return get_memory_service_address(memory_dicts[0])
+    except Exception:
+        logger.exception("Failed to get memory service address")
+        return None
+
+
+def format_error_response(response_text: str, status_code: int, reason_phrase: str) -> dict:
+    """Format error response from broker, trying to parse JSON first."""
+    try:
+        error_data = json.loads(response_text)
+        return {'error': error_data}
+    except (json.JSONDecodeError, ValueError):
+        return {'error': {'message': f'{status_code} {reason_phrase}', 'type': 'server_error'}}
+
+
+def build_broker_unavailable_body(message: str, error_type: str) -> dict:
+    """Build a structured body for broker-unavailable errors."""
+    return {
+        "error": {"message": message, "type": error_type},
+        "code": "broker_unavailable",
+        "fallback": "poll",
+    }
+
+
+def build_broker_unavailable_response(message: str, error_type: str) -> JSONResponse:
+    """Build the 503 JSONResponse for broker-unavailable errors."""
+    return JSONResponse(
+        content=build_broker_unavailable_body(message, error_type),
+        status_code=503,
+    )
+
+
+async def proxy_sse_stream(url: str):
+    """Proxy SSE stream from broker service."""
+    timeout = httpx.Timeout(BROKER_CONNECT_TIMEOUT, read=None)
+    try:
+        async with (
+            httpx.AsyncClient(timeout=timeout) as client,
+            client.stream("GET", url) as response,
+        ):
+            if response.status_code != 200:
+                response_text = await response.aread()
+                error = format_error_response(
+                    response_text.decode("utf-8"),
+                    response.status_code,
+                    response.reason_phrase
+                )
+                yield f"data: {json.dumps(error)}\n\n"
+                return
+
+            async for line in response.aiter_lines():
+                if line.strip():
+                    yield line + "\n\n"
+    except httpx.ConnectError as e:
+        logger.error(f"Failed to connect to broker at {url}: {e}")
+        yield f"data: {json.dumps(build_broker_unavailable_body('Failed to connect to broker service', 'connection_error'))}\n\n"
+    except Exception as e:
+        logger.exception("Error proxying SSE stream")
+        yield f"data: {json.dumps({'error': {'message': str(e), 'type': 'server_error'}})}\n\n"
+
+
+def sse_error_event(message: str, error_type: str, code: str) -> str:
+    """Format an OpenAI-style error as an SSE event."""
+    error: StreamingErrorResponse = {"error": {"message": message, "type": error_type, "code": code}}
+    return f"data: {json.dumps(error)}\n\n"
+
+
+def terminal_sse_events(status: dict) -> list[str]:
+    """Build the closing SSE events for a Query that reached a terminal phase."""
+    if status.get("phase") != QUERY_PHASE_ERROR:
+        return [SSE_DONE_EVENT]
+    return [sse_error_event(query_error_message(status), "server_error", "query_error"), SSE_DONE_EVENT]
+
+
+class QueryPhaseTracker:
+    """Follows a Query's phase by reading it once and then watching from that resourceVersion."""
+
+    def __init__(
+        self,
+        query_name: str,
+        namespace: str,
+        namespace_given: bool,
+        impersonation: ImpersonationConfig | None,
+    ):
+        self.query_name = query_name
+        self.namespace = namespace
+        self.namespace_given = namespace_given
+        self.impersonation = impersonation
+        self.closing_events: list[str] = []
+        self.terminal = asyncio.Event()
+
+    def observe(self, query: dict) -> bool:
+        """Record the Query's state and return True once it is terminal."""
+        status = query.get("status") or {}
+        if status.get("phase") in TERMINAL_QUERY_PHASES:
+            self.finish(terminal_sse_events(status))
+            return True
+        return False
+
+    def finish(self, events: list[str]) -> None:
+        self.closing_events = events
+        self.terminal.set()
+
+    async def run(self) -> None:
+        """Track the phase until it is terminal. Raises when tracking cannot continue."""
+        async with get_impersonating_api_client(self.impersonation) as api:
+            custom_api = k8s_client.CustomObjectsApi(api)
+            while True:
+                try:
+                    query = await custom_api.get_namespaced_custom_object(
+                        GROUP, VERSION, self.namespace, "queries", self.query_name
+                    )
+                except ApiException as e:
+                    if e.status == 404 and self.namespace_given:
+                        self.finish([sse_error_event("Query not found", "server_error", "query_not_found"), SSE_DONE_EVENT])
+                        return
+                    raise
+                if self.observe(query):
+                    return
+                try:
+                    if await self.watch(custom_api, query["metadata"]["resourceVersion"]):
+                        return
+                except ApiException as e:
+                    if e.status != 410:
+                        raise
+
+    async def watch(self, custom_api, resource_version: str) -> bool:
+        """Watch until the Query is terminal (True) or the watch closes (False)."""
+        async with k8s_watch.Watch() as query_watch:
+            async for event in query_watch.stream(
+                custom_api.list_namespaced_custom_object,
+                group=GROUP,
+                version=VERSION,
+                namespace=self.namespace,
+                plural="queries",
+                field_selector=f"metadata.name={self.query_name}",
+                resource_version=resource_version,
+                timeout_seconds=QUERY_WATCH_TIMEOUT_SECONDS,
+            ):
+                if event["type"] == "DELETED":
+                    self.finish([sse_error_event("Query was deleted", "server_error", "query_deleted"), SSE_DONE_EVENT])
+                    return True
+                if event["type"] in ("ADDED", "MODIFIED") and self.observe(event["raw_object"]):
+                    return True
+        return False
+
+
+def report_tracker_failure(task: asyncio.Task, query_name: str) -> None:
+    """Log why phase tracking stopped, so the stream falls back to the idle timeout visibly."""
+    if task.cancelled() or task.exception() is None:
+        return
+    error = task.exception()
+    logger.warning(f"Stopped tracking Query {query_name} phase, relying on the idle timeout: {error}", exc_info=error)
+
+
+async def watch_chunks_until_terminal(
+    url: str,
+    query_name: str,
+    namespace: str | None,
+    impersonation: ImpersonationConfig | None,
+):
+    """Relay the broker chunk stream, closing it once the Query reaches a terminal phase."""
+    tracker = QueryPhaseTracker(
+        query_name,
+        namespace or get_context()["namespace"],
+        namespace is not None,
+        impersonation,
+    )
+    tracker_task = asyncio.create_task(tracker.run())
+    tracker_task.add_done_callback(lambda task: report_tracker_failure(task, query_name))
+    terminal_wait = asyncio.ensure_future(tracker.terminal.wait())
+    stream = proxy_sse_stream(url)
+    next_line = asyncio.ensure_future(anext(stream))
+    loop = asyncio.get_running_loop()
+    last_line_at = loop.time()
+    grace_deadline = None
+    try:
+        while True:
+            waiters = {next_line}
+            if grace_deadline is None:
+                waiters.add(terminal_wait)
+                deadline = last_line_at + BROKER_CHUNK_IDLE_TIMEOUT_SECONDS
+            else:
+                deadline = grace_deadline
+            if not tracker_task.done():
+                waiters.add(tracker_task)
+            done, _ = await asyncio.wait(
+                waiters, timeout=max(0.0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED
+            )
+
+            if next_line in done:
+                try:
+                    line = next_line.result()
+                except StopAsyncIteration:
+                    return
+                yield line
+                if line.strip() == SSE_DONE_LINE:
+                    return
+                last_line_at = loop.time()
+                next_line = asyncio.ensure_future(anext(stream))
+                continue
+
+            if grace_deadline is None and terminal_wait in done:
+                grace_deadline = loop.time() + CHUNK_TERMINAL_GRACE_SECONDS
+                continue
+
+            if tracker_task in done:
+                continue
+
+            if grace_deadline is not None:
+                logger.info(f"Query {query_name} finished but the broker sent no [DONE], closing stream")
+                for event in tracker.closing_events:
+                    yield event
+                return
+
+            if loop.time() < last_line_at + BROKER_CHUNK_IDLE_TIMEOUT_SECONDS:
+                continue
+            logger.warning(f"No chunks for Query {query_name} in {BROKER_CHUNK_IDLE_TIMEOUT_SECONDS:.0f}s, closing stream")
+            yield sse_error_event(f"No data from broker for {BROKER_CHUNK_IDLE_TIMEOUT_SECONDS:.0f}s", "timeout_error", "broker_idle_timeout")
+            yield SSE_DONE_EVENT
+            return
+    finally:
+        tasks = (next_line, terminal_wait, tracker_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await stream.aclose()
+
+
+async def proxy_broker_request(
+    memory: str,
+    path: str,
+    watch: bool = False,
+    params: dict | None = None,
+    impersonation: ImpersonationConfig | None = None,
+):
+    """Generic proxy for broker requests - handles both SSE streaming and JSON fetching."""
+    broker_url = await get_broker_url(memory, impersonation=impersonation)
+    if not broker_url:
+        return build_broker_unavailable_response(
+            f"Memory service '{memory}' not available", "service_unavailable"
+        )
+
+    if path.startswith("/traces/"):
+        trace_id = path.removeprefix("/traces/")
+        if not re.fullmatch(r"[A-Za-z0-9+/]{22}==", trace_id):
+            validate_path_segment(trace_id, "trace_id")
+        safe_url = build_safe_url(broker_url, "traces") + "/" + quote(trace_id, safe="")
+    else:
+        safe_url = validate_and_build_url(broker_url, path)
+
+    query_params = {k: v for k, v in (params or {}).items() if v is not None}
+
+    if watch:
+        query_params["watch"] = "true"
+        url = safe_url
+        if query_params:
+            url += f"?{urlencode(query_params)}"
+        logger.info(f"Proxying SSE stream from {url}")
+        return StreamingResponse(
+            proxy_sse_stream(url),
+            media_type="text/event-stream",
+            headers=sse_headers,
+        )
+
+    try:
+        timeout = httpx.Timeout(BROKER_CONNECT_TIMEOUT)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            url = safe_url
+            if query_params:
+                url += f"?{urlencode(query_params)}"
+            response = await client.get(url)
+            return JSONResponse(content=response.json(), status_code=response.status_code)
+    except httpx.ConnectError as e:
+        logger.error(f"Failed to connect to broker: {e}")
+        return build_broker_unavailable_response(
+            "Failed to connect to broker service", "connection_error"
+        )
+    except Exception as e:
+        logger.exception("Error fetching from broker")
+        return JSONResponse(
+            content={"error": {"message": str(e), "type": "server_error"}},
+            status_code=500,
+        )
+
+
+@router.get("/traces")
+async def get_traces(
+    request: Request,
+    watch: bool = Query(False, description="Stream traces via SSE"),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int = Query(100, description="Max traces to return"),
+    cursor: int | None = Query(None, description=DESC_CURSOR),
+    session_id: str | None = Query(None, description="Filter by session ID"),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream OTEL traces from the broker."""
+    return await proxy_broker_request(
+        memory, "/traces", watch,
+        {"limit": limit, "cursor": cursor, "session_id": session_id},
+        impersonation=impersonation,
+    )
+
+
+@router.get("/traces/{trace_id:path}")
+async def get_trace(
+    request: Request,
+    trace_id: str,
+    watch: bool = Query(False, description="Stream trace spans via SSE"),
+    from_beginning: bool = Query(False, alias="from-beginning", description="Include existing spans"),
+    cursor: int | None = Query(None, description=DESC_CURSOR_STREAM),
+    memory: str = Query("default", description=DESC_MEMORY),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream a specific trace from the broker."""
+    params = {"cursor": cursor}
+    if from_beginning:
+        params["from-beginning"] = "true"
+    return await proxy_broker_request(memory, f"/traces/{trace_id}", watch, params, impersonation=impersonation)
+
+
+@router.get("/messages")
+async def get_messages(
+    request: Request,
+    watch: bool = Query(False, description="Stream messages via SSE"),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int = Query(100, description="Max messages to return"),
+    cursor: int | None = Query(None, description=DESC_CURSOR),
+    conversation_id: str | None = Query(None, description="Filter by conversation ID"),
+    query_id: str | None = Query(None, description="Filter by query ID"),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream messages from the broker."""
+    return await proxy_broker_request(
+        memory, "/messages", watch,
+        {"limit": limit, "cursor": cursor, "conversation_id": conversation_id, "query_id": query_id},
+        impersonation=impersonation,
+    )
+
+
+@router.get("/events")
+async def get_events(
+    request: Request,
+    watch: bool = Query(False, description="Stream events via SSE"),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int = Query(100, description="Max events to return"),
+    cursor: int | None = Query(None, description=DESC_CURSOR),
+    session_id: str | None = Query(None, description="Filter by session ID"),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream operation events from the broker."""
+    return await proxy_broker_request(
+        memory, "/events", watch,
+        {"limit": limit, "cursor": cursor, "session_id": session_id},
+        impersonation=impersonation,
+    )
+
+
+@router.get("/events/{query_id}")
+async def get_events_by_query(
+    request: Request,
+    query_id: str,
+    watch: bool = Query(False, description="Stream events via SSE"),
+    from_beginning: bool = Query(False, alias="from-beginning", description="Include existing events"),
+    cursor: int | None = Query(None, description=DESC_CURSOR_STREAM),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int = Query(100, description="Max events to return"),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream events for a specific query."""
+    params = {"limit": limit, "cursor": cursor}
+    if from_beginning:
+        params["from-beginning"] = "true"
+    return await proxy_broker_request(memory, f"/events/{query_id}", watch, params, impersonation=impersonation)
+
+
+@router.get("/chunks")
+async def get_chunks(
+    request: Request,
+    watch: bool = Query(False, description="Stream chunks via SSE"),
+    query_id: str | None = Query(None, alias="query-id", description="Filter by query ID"),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int = Query(100, description="Max chunks to return"),
+    cursor: int | None = Query(None, description=DESC_CURSOR),
+    namespace: str | None = Query(None, description=NAMESPACE_DESCRIPTION),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream LLM chunks from the broker."""
+    if watch and query_id:
+        broker_url = await get_broker_url(memory, impersonation=impersonation)
+        if not broker_url:
+            return build_broker_unavailable_response(
+                f"Memory service '{memory}' not available", "service_unavailable"
+            )
+        # Validate query_id to prevent path traversal
+        validate_path_segment(query_id, "query_id")
+        url = build_safe_url(broker_url, "stream", query_id) + "?from-beginning=true"
+        logger.info(f"Proxying chunks SSE stream from {url}")
+        return StreamingResponse(
+            watch_chunks_until_terminal(url, query_id, namespace, impersonation),
+            media_type="text/event-stream",
+            headers=sse_headers,
+        )
+
+    return await proxy_broker_request(
+        memory, "/stream", watch,
+        {"limit": limit, "cursor": cursor},
+        impersonation=impersonation,
+    )
+
+
+@router.get("/sessions")
+async def get_sessions(
+    request: Request,
+    watch: bool = Query(False, description="Stream sessions via SSE"),
+    memory: str = Query("default", description=DESC_MEMORY),
+    limit: int | None = Query(None, description="Max sessions to return"),
+    cursor: int | None = Query(None, description=DESC_CURSOR),
+    status: str | None = Query(None, description="Filter by status (active/idle/error)"),
+    date_from: str | None = Query(None, description="Filter sessions from this date"),
+    date_to: str | None = Query(None, description="Filter sessions to this date"),
+    search: str | None = Query(None, description="Search by session ID or participant"),
+    sort: str | None = Query(None, description="Sort field (date, name, conversations)"),
+    order: str | None = Query(None, description="Sort order (asc/desc)"),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get or stream sessions from the broker. Sessions are global broker state, not memory-scoped, but the memory parameter selects which broker service to query."""
+    return await proxy_broker_request(
+        memory, "/sessions", watch,
+        {
+            "limit": limit,
+            "cursor": cursor,
+            "status": status,
+            "dateFrom": date_from,
+            "dateTo": date_to,
+            "search": search,
+            "sort": sort,
+            "order": order,
+        },
+        impersonation=impersonation,
+    )
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(
+    request: Request,
+    session_id: str,
+    memory: str = Query("default", description=DESC_MEMORY),
+    impersonation: ImpersonationConfig | None = _impersonation_dependency,
+):
+    """Get a single session by ID from the broker."""
+    return await proxy_broker_request(memory, f"/sessions/{session_id}", False, {}, impersonation=impersonation)

@@ -1,0 +1,10 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-query-override-ttl
+spec:
+  input: "test explicit ttl overrides aeosconfig"
+  ttl: 5m
+  target:
+    type: agent
+    name: placeholder-agent

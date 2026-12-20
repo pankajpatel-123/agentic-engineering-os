@@ -1,0 +1,12 @@
+dependencies:
+- name: argo-workflows
+  repository: https://argoproj.github.io/argo-helm
+  version: 2.0.13
+- name: aeos-tenant
+  repository: file://../../../charts/aeos-tenant
+  version: 0.3.0-rc
+- name: tenant
+  repository: https://operator.min.io/
+  version: 7.1.1
+digest: sha256:80d9b2030c023b4848b9e4468098780809c5040bcca4095aa2dce6138d448059
+generated: "2026-12-20T13:39:20.323101122Z"

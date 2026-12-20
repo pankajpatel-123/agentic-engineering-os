@@ -1,0 +1,201 @@
+name: e2e-aeos-cli
+description: End-to-end test for the AEOS CLI
+
+inputs:
+  azure-openai-key:
+    description: Azure OpenAI API key for testing
+    required: true
+  azure-openai-base-url:
+    description: Azure OpenAI base URL
+    required: true
+  model-type:
+    description: Model provider type
+    required: true
+  model-name:
+    description: Model name/version
+    required: true
+  model-api-version:
+    description: Model API version (Azure only)
+    required: true
+  ci-cache-registry:
+    description: CI cache registry URL
+    required: true
+  ci-cache-registry-hostname:
+    description: CI cache registry hostname
+    required: true
+  ci-cache-registry-username:
+    description: Username for CI cache registry
+    required: true
+  ci-cache-registry-password:
+    description: Password for CI cache registry
+    required: true
+  aeos-image-tag:
+    description: Tag for Aeos images
+    required: true
+  is-fork-pr:
+    description: Whether this is a fork PR
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install dependencies
+      shell: bash
+      run: |
+        sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+        sudo chmod +x /usr/local/bin/yq
+        curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+        export PATH="$HOME/.local/bin:$PATH"
+        sudo apt-get update && sudo apt-get install -y gettext
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Configure K3s registry authentication
+      if: ${{ inputs.is-fork-pr == 'false' }}
+      shell: bash
+      run: |
+        sudo mkdir -p /etc/rancher/k3s
+        cat <<EOF | sudo tee /etc/rancher/k3s/registries.yaml
+        mirrors:
+          ${{ inputs.ci-cache-registry-hostname }}:
+            endpoint:
+              - "https://${{ inputs.ci-cache-registry-hostname }}"
+        configs:
+          ${{ inputs.ci-cache-registry-hostname }}:
+            auth:
+              username: ${{ inputs.ci-cache-registry-username }}
+              password: ${{ inputs.ci-cache-registry-password }}
+        EOF
+
+    - name: Setup K3s cluster
+      uses: ./.github/actions/setup-k3s
+      with:
+        metrics-enabled: false
+        traefik-enabled: false
+
+    - name: Install Aeos CLI
+      shell: bash
+      run: |
+        set -x
+        cd tools/aeos-cli
+        npm install
+        npm run build
+        npm install -g .
+        which aeos
+        ls -la $(which aeos)
+
+    - name: Check Status
+      shell: bash
+      run: aeos status
+
+    - name: Login to Docker Registry
+      if: ${{ inputs.is-fork-pr == 'false' }}
+      shell: bash
+      run: |
+        echo "${{ inputs.ci-cache-registry-password }}" | docker login ${{ inputs.ci-cache-registry-hostname }} -u "${{ inputs.ci-cache-registry-username }}" --password-stdin
+
+    - name: Install Aeos from local charts
+      shell: bash
+      run: |
+        # Install cert-manager (required dependency)
+        helm repo add jetstack https://charts.jetstack.io --force-update
+        helm upgrade --install cert-manager jetstack/cert-manager \
+          --namespace cert-manager \
+          --create-namespace \
+          --set crds.enabled=true \
+          --wait --timeout=5m
+
+        # Install aeos-controller from local chart (includes CRDs)
+        # Use pre-built controller image from registry cache
+        helm upgrade --install aeos-controller aeos/dist/chart \
+          --namespace aeos-system \
+          --create-namespace \
+          --set controllerManager.container.image.repository="${{ inputs.ci-cache-registry }}/aeos-controller" \
+          --set controllerManager.container.image.tag="${{ inputs.aeos-image-tag }}" \
+          --set controllerManager.container.image.pullPolicy=Always \
+          --wait --timeout=5m
+
+        helm upgrade --install aeos-completions aeos/executors/completions/chart \
+          --namespace aeos-system \
+          --set image.repository="${{ inputs.ci-cache-registry }}/aeos-completions" \
+          --set image.tag="${{ inputs.aeos-image-tag }}" \
+          --set image.pullPolicy=Always \
+          --wait --timeout=5m
+
+        # Install aeos-broker from local chart — aeos-tenant now refuses to
+        # install without a broker Service already present in the namespace.
+        helm upgrade --install aeos-broker services/aeos-broker/chart \
+          --namespace default \
+          --set app.image.repository="${{ inputs.ci-cache-registry }}/aeos-broker" \
+          --set app.image.tag="${{ inputs.aeos-image-tag }}" \
+          --set app.image.pullPolicy=Always \
+          --set restartController.enabled=false \
+          --wait --timeout=5m
+
+        # Install aeos-tenant from local chart
+        helm upgrade --install aeos-tenant charts/aeos-tenant \
+          --namespace default \
+          --wait --timeout=5m
+
+        # Install aeos-api from local chart
+        helm upgrade --install aeos-api services/aeos-api/chart \
+          --namespace default \
+          --set app.image.repository="${{ inputs.ci-cache-registry }}/aeos-api" \
+          --set app.image.tag="${{ inputs.aeos-image-tag }}" \
+          --set app.image.pullPolicy="Always" \
+          --wait --timeout=5m
+
+        # Install aeos-dashboard from local chart
+        helm upgrade --install aeos-dashboard services/aeos-dashboard/chart \
+          --namespace default \
+          --set app.image.repository="${{ inputs.ci-cache-registry }}/aeos-dashboard" \
+          --set app.image.tag="${{ inputs.aeos-image-tag }}" \
+          --set app.image.pullPolicy="Always" \
+          --wait --timeout=5m
+
+        aeos --version
+
+    - name: Wait for Aeos components to be ready
+      shell: bash
+      run: |
+        aeos status \
+          aeos-controller \
+          aeos-api \
+          aeos-dashboard \
+          --wait-for-ready=15m
+
+        aeos status
+
+    - name: Create default model
+      shell: bash
+      run: |
+        aeos models create default \
+          --type "${{ inputs.model-type }}" \
+          --model "${{ inputs.model-name }}" \
+          --base-url "${{ inputs.azure-openai-base-url }}" \
+          --api-key "${{ inputs.azure-openai-key }}" \
+          --api-version "${{ inputs.model-api-version }}" \
+          --yes
+
+        kubectl wait --for=jsonpath='{.status.conditions[?(@.type=="ModelAvailable")].status}'=True \
+          model/default \
+          --timeout=5m
+
+    - name: Run Query
+      shell: bash
+      run: |
+        aeos query model/default "Hello, please confirm you received this test message" -o yaml
+
+    - name: Uninstall Aeos
+      shell: bash
+      run: |
+        helm uninstall aeos-dashboard --namespace default --ignore-not-found || true
+        helm uninstall aeos-api --namespace default --ignore-not-found || true
+        helm uninstall aeos-tenant --namespace default --ignore-not-found || true
+        helm uninstall aeos-broker --namespace default --ignore-not-found || true
+        helm uninstall aeos-controller --namespace aeos-system --ignore-not-found || true
+        aeos status
+        sleep 10 && aeos status

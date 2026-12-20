@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: selector-team-query
+spec:
+  input: "Analyze the benefits and challenges of implementing microservices architecture in enterprise applications."
+  target:
+    type: team
+    name: selector-team

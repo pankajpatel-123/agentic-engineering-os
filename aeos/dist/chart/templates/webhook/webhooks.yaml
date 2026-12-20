@@ -1,0 +1,392 @@
+{{- if eq (include "chart.aeosWebhooksEnabled" .) "true" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: aeos-mutating-webhook-configuration
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- if .Values.certmanager.enable }}
+    cert-manager.io/inject-ca-from: "{{ $.Release.Namespace }}/serving-cert"
+    {{- end }}
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+webhooks:
+  - name: magent-v1.kb.io
+    objectSelector:
+      matchExpressions:
+      - key: "aeos.pankajpatel-123.github.io/skip-webhook-validation"
+        operator: "NotIn"
+        values: ["true"]
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-aeos-pankajpatel-123-github-io-v1alpha1-agent
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - agents
+  - name: mmodel-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-aeos-pankajpatel-123-github-io-v1alpha1-model
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - models
+  - name: mmcpserver-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted-unless-name-label-differs
+      expression: "!has(object.metadata.deletionTimestamp) || (has(object.metadata.labels) && 'aeos.pankajpatel-123.github.io/name' in object.metadata.labels && object.metadata.labels['aeos.pankajpatel-123.github.io/name'] != object.metadata.name)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-aeos-pankajpatel-123-github-io-v1alpha1-mcpserver
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - mcpservers
+  - name: mquery-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-aeos-pankajpatel-123-github-io-v1alpha1-query
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - queries
+  - name: mteam-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-aeos-pankajpatel-123-github-io-v1alpha1-team
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - teams
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: aeos-validating-webhook-configuration
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    {{- if .Values.certmanager.enable }}
+    cert-manager.io/inject-ca-from: "{{ $.Release.Namespace }}/serving-cert"
+    {{- end }}
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+webhooks:
+  - name: vagent-v1.kb.io
+    objectSelector:
+      matchExpressions:
+      - key: "aeos.pankajpatel-123.github.io/skip-webhook-validation"
+        operator: "NotIn"
+        values: ["true"]
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-agent
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - agents
+  - name: varkconfig-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-aeosconfig
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - aeosconfigs
+  - name: vmcpserver-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-mcpserver
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - mcpservers
+  - name: vmodel-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-model
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - models
+  - name: vquery-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-query
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - queries
+  - name: vteam-v1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-team
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - teams
+  - name: vtool-v1.kb.io
+    objectSelector:
+      matchExpressions:
+      - key: "aeos.pankajpatel-123.github.io/skip-webhook-validation"
+        operator: "NotIn"
+        values: ["true"]
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1alpha1-tool
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1alpha1
+        resources:
+          - tools
+  - name: va2aserver-v1prealpha1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1prealpha1-a2aserver
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1prealpha1
+        resources:
+          - a2aservers
+  - name: vexecutionengine-v1prealpha1.kb.io
+    {{- if $.Values.controllerManager.watchNamespaces }}{{ include "aeos.watchNamespaceSelector" $ | nindent 4 }}{{- end }}
+    matchConditions:
+    - name: not-being-deleted
+      expression: "!has(object.metadata.deletionTimestamp)"
+    clientConfig:
+      service:
+        name: aeos-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-aeos-pankajpatel-123-github-io-v1prealpha1-executionengine
+    failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds | default 10 }}
+    sideEffects: None
+    admissionReviewVersions:
+      - v1
+    rules:
+      - operations:
+          - CREATE
+          - UPDATE
+        apiGroups:
+          - aeos.pankajpatel-123.github.io
+        apiVersions:
+          - v1prealpha1
+        resources:
+          - executionengines
+{{- end }}

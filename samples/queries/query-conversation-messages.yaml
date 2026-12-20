@@ -1,0 +1,12 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: conversation-followup
+  namespace: default
+spec:
+  type: user
+  input: "What is the sum of all previous sums?"
+  conversationId: "your-conversation-id-here"
+  target:
+    type: agent
+    name: sample-agent

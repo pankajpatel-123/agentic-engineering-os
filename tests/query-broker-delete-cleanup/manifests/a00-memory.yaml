@@ -1,0 +1,11 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Memory
+metadata:
+  name: delete-cleanup-memory
+spec:
+  address:
+    valueFrom:
+      serviceRef:
+        name: aeos-broker
+        namespace: default
+        port: http

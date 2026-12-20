@@ -1,0 +1,1893 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths-ignore:
+      - 'docs/**'
+      - 'examples/**'
+      - 'samples/**'
+      - 'openspec/**'
+      - '**.md'
+  workflow_dispatch:
+
+# Release please will create pull requests, update the changelog, and cicd will
+# deploy the docs and modules and create tags and labels.
+permissions:
+  contents: write
+  pull-requests: write
+  pages: write
+  id-token: write
+  issues: write
+  packages: write
+  # Required to trigger the 'deploy' workflow when a release is created.
+  actions: write
+
+# Concurrency is per-workflow, per-pull request or branch. This means that
+# existing workflows are *only* cancelled if someone pushes a new commit to the
+# same pull request or branch (which only triggers for 'main' in this workflow).
+# People therefore cannot cancel each others' build, only cancel pending builds
+# on their own PRs.
+# This pattern does *not* apply to the 'main' branch - which we want to always
+# have the full pipeline run on.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CHAINSAW_VERSION: v0.2.15
+
+jobs:
+  # Setup job to determine container cache registry
+  setup-container-cache-registry:
+    runs-on: ubuntu-24.04
+    outputs:
+      ci-cache-registry: ${{ steps.setup-registry.outputs.ci-cache-registry }}
+      ci-cache-registry-hostname: ${{ steps.setup-registry.outputs.ci-cache-registry-hostname }}
+      is-fork-pr: ${{ steps.setup-registry.outputs.is-fork-pr }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - id: setup-registry
+        uses: ./.github/actions/setup-container-cache-registry
+        with:
+          docker-cicd-cache-registry: ${{ vars.DOCKER_CICD_CACHE_REGISTRY }}
+
+  # Security scan with Aikido
+  #
+  # Source and dependency PR gating is handled by Aikido's connected GitHub App
+  # (the "PR checks app"), which posts a status check directly on pull requests.
+  # Aikido's API rejects running the github-actions-workflow Action on a repo
+  # that is already protected by the PR checks app, so there is no CI job for it
+  # here. Container images are still scanned in CI via aikido-container-scan.
+
+  # Build and test Aeos itself.
+  build-and-test-aeos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.9"
+          cache: true
+          cache-dependency-path: |
+            aeos/go.sum
+            tools/faeos/go.sum
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: "3.18.6"
+
+      - name: Install gcov2lcov
+        run: go install github.com/jandelgado/gcov2lcov@latest
+
+      - name: Run tests
+        run: cd aeos && make test
+
+      - name: Run linting
+        run: cd aeos && make lint
+
+      - name: Build binary
+        run: cd aeos && make build
+      
+      - name: Generate LCOV from Go coverage
+        run: |
+          mkdir -p aeos/unit-tests
+          cp aeos/cover.out aeos/unit-tests/
+          cd aeos && gcov2lcov -infile unit-tests/cover.out -outfile unit-tests/lcov.info
+      
+      - uses: ./.github/actions/collect-coverage
+        with:
+          source-path: aeos/unit-tests/
+          artifact-folder: aeos/unit-tests
+          artifact-suffix: aeos-unit
+
+  integration-test-postgresql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 16-alpine is the chart default; 15-alpine is the documented minimum —
+        # keep it in lockstep with minServerVersionNum in internal/storage/postgresql.
+        # Nothing else enforces the floor: testing only the current major is how
+        # unsupported constructs reached main unnoticed.
+        postgres-tag: [16-alpine, 15-alpine]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.9"
+          cache: true
+          cache-dependency-path: aeos/go.sum
+
+      - uses: ./.github/actions/setup-k3s
+        with:
+          metrics-enabled: false
+          traefik-enabled: false
+          mock-llm-enabled: false
+
+      - name: Deploy PostgreSQL (aeos-storage-dev)
+        run: |
+          helm upgrade --install aeos-storage-dev charts/aeos-storage-dev \
+            --namespace aeos-system --create-namespace \
+            --set image.tag=${{ matrix.postgres-tag }} \
+            --wait --timeout=120s
+          kubectl -n aeos-system wait --for=condition=ready \
+            pod -l app=aeos-storage-dev --timeout=120s
+          # Expose Postgres on the k3s node (which is the runner itself, so the
+          # NodePort is reachable at localhost). Let Kubernetes assign a free
+          # port to avoid a hardcoded value, then hand it to the test step.
+          kubectl -n aeos-system patch svc aeos-storage-dev --type=merge \
+            -p '{"spec":{"type":"NodePort"}}'
+          node_port=$(kubectl -n aeos-system get svc aeos-storage-dev \
+            -o jsonpath='{.spec.ports[0].nodePort}')
+          if [ -z "${node_port}" ]; then
+            echo "failed to read assigned NodePort"
+            exit 1
+          fi
+          echo "POSTGRES_PORT=${node_port}" >> "$GITHUB_ENV"
+
+      - name: Run PostgreSQL integration tests
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_USER: postgres
+          POSTGRES_DB: aeos
+          POSTGRES_PASSWORD: aeosdev123
+        run: |
+          ready=false
+          for i in $(seq 1 30); do
+            if pg_isready -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -q; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" != "true" ]; then
+            echo "PostgreSQL did not become ready in time"
+            exit 1
+          fi
+          # Capture the -json stream to a file and read go's exit code directly.
+          # Piping into a formatter that ends in `|| true` resets PIPESTATUS to (0),
+          # so a compile failure or test failure would be reported as a green job -
+          # exactly the silent no-op this job exists to prevent.
+          status=0
+          (cd aeos && go test -tags integration ./internal/storage/postgresql/... -timeout 20m \
+            -coverprofile=cover.out -covermode=atomic -json) \
+            > /tmp/gotest.json 2> /tmp/gotest.stderr || status=$?
+          # Build/compile errors and module downloads go to stderr, not the -json
+          # stream, so a "[build failed]" run otherwise shows no diagnostic in the
+          # log or the uploaded artifact. Keep stderr grouped (download noise), and
+          # point at it loudly when the run failed.
+          echo "::group::go test stderr"
+          cat /tmp/gotest.stderr
+          echo "::endgroup::"
+          if [ "$status" -ne 0 ] && [ -s /tmp/gotest.stderr ]; then
+            echo "::error::go test failed; see 'go test stderr' group above for build/compile diagnostics"
+          fi
+          jq -r 'select(.Action=="output") | .Output' /tmp/gotest.json | grep -v '^$' || true
+          echo "::group::Test runtimes (top 10 slowest)"
+          jq -r 'select((.Action=="pass" or .Action=="fail") and .Test) | "\(.Elapsed)s\t\(.Action | ascii_upcase)\t\(.Test)"' /tmp/gotest.json | sort -rn | head -10
+          echo "::endgroup::"
+          # This job provisions Postgres, so no test in this package should skip.
+          # A skip means the suite never really ran (unset/renamed env var,
+          # unreachable DB, build-tag mistake) and green would be a lie - fail loud.
+          skipped=$(jq -r 'select(.Action=="skip" and .Test) | .Test' /tmp/gotest.json)
+          if [ -n "$skipped" ]; then
+            echo "::error::Integration tests skipped despite Postgres being provisioned:"
+            echo "$skipped"
+            exit 1
+          fi
+          exit "$status"
+
+      # Coverage is identical across matrix legs; collect it once, from the
+      # first leg — no tag literal to keep in sync with the matrix.
+      - name: Install gcov2lcov
+        if: strategy.job-index == 0
+        run: go install github.com/jandelgado/gcov2lcov@latest
+
+      - name: Generate LCOV from integration coverage
+        if: strategy.job-index == 0
+        run: |
+          mkdir -p aeos/integration-tests
+          cp aeos/cover.out aeos/integration-tests/
+          cd aeos && gcov2lcov -infile integration-tests/cover.out -outfile integration-tests/lcov.info
+
+      - uses: ./.github/actions/collect-coverage
+        if: strategy.job-index == 0
+        with:
+          source-path: aeos/integration-tests/
+          artifact-folder: aeos/integration-tests
+          artifact-suffix: aeos-integration-postgres
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgresql-integration-gotest-json-${{ matrix.postgres-tag }}
+          path: |
+            /tmp/gotest.json
+            /tmp/gotest.stderr
+          if-no-files-found: warn
+
+  build-and-test-services:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.9"
+          cache: true
+          cache-dependency-path: |
+            aeos/go.sum
+            tools/faeos/go.sum
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.21"
+
+      - name: Install ruff
+        uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.12.2"
+          args: "--version"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache openapi-generator JAR
+        uses: actions/cache@v4
+        with:
+          path: lib/aeos-sdk/.openapi-generator-cli
+          key: openapi-generator-jar-${{ hashFiles('lib/aeos-sdk/openapitools.json') }}
+
+      - run: make -j24 services-build-all
+
+      - name: Check generated types are unchanged
+        run: |
+          # Now fail the CI if the generated file differs from committed
+          if ! git diff --exit-code services/aeos-dashboard/aeos-dashboard/lib/api/generated/types.ts; then
+            echo "Error: Generated types.ts file has changed. Please regenerate and commit the changes."
+            exit 1
+          fi
+
+      - run: make -j24 services-test-all
+      
+      - uses: ./.github/actions/collect-coverage
+        with:
+          source-path: services/aeos-api/aeos-api/coverage/
+          artifact-folder: aeos-api/unit-tests
+          artifact-suffix: aeos-api-unit
+
+      - uses: ./.github/actions/collect-coverage
+        with:
+          source-path: services/aeos-dashboard/aeos-dashboard/coverage/
+          artifact-folder: aeos-dashboard/unit-tests
+          artifact-suffix: aeos-dashboard-unit
+
+  build-containers:
+    needs: [setup-container-cache-registry, build-libs]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - path: aeos
+            image: aeos-controller
+          - path: aeos
+            image: aeos-controller-migrate
+            dockerfile: Dockerfile.migrate
+          - path: aeos
+            image: aeos-completions
+            dockerfile: Dockerfile.completions
+          - path: services/aeos-api
+            image: aeos-api
+            install-uv: true
+            prebuild: "make aeos-api-deps && mkdir -p services/aeos-api/aeos-api/out && cp out/aeos-sdk/py-sdk/dist/aeos_sdk-*.whl services/aeos-api/aeos-api/out/"
+          - path: services/aeos-dashboard
+            image: aeos-dashboard
+            install-uv: true
+            prebuild: "make aeos-dashboard-deps"
+          - path: services/aeos-broker/aeos-broker
+            image: aeos-broker
+          - path: services/aeos-broker/aeos-broker
+            image: aeos-broker-migrate
+            dockerfile: Dockerfile.migrate
+          - path: services/aeos-mcp
+            image: aeos-mcp
+            install-uv: true
+            prebuild: "make aeos-mcp-deps && mkdir -p services/aeos-mcp/aeos-mcp/out && cp out/aeos-sdk/py-sdk/dist/aeos_sdk-*.whl services/aeos-mcp/aeos-mcp/out/"
+          - path: services/argo-workflows/exporter
+            image: argo-workflows-exporter
+          - path: tools/aeos-cli
+            image: aeos-cli
+            prebuild: "make aeos-cli-build"
+          - path: images/aeos-tools
+            image: aeos-tools
+            prebuild: "make aeos-cli-build && cp -r tools aeos images/aeos-tools/"
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download library artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: out-libs-${{ github.sha }}
+          path: out/
+
+      - name: Install uv
+        if: matrix.install-uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          # Pinned to match the Dockerfile uv version and to skip setup-uv's
+          # "find latest" GitHub API lookup, which has stalled CI for minutes.
+          version: "0.11.21"
+
+      - name: Login to Docker Registry
+        if: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr == 'false' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry-hostname }}
+          username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - uses: ./.github/actions/build-image
+        with:
+          path: ${{ matrix.path }}
+          image: ${{ matrix.image }}
+          tag: ${{ github.sha }}
+          registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          platforms: linux/amd64
+          push: true
+          prebuild: ${{ matrix.prebuild }}
+          dockerfile: ${{ matrix.dockerfile || 'Dockerfile' }}
+
+  aikido-container-scan:
+    needs: [setup-container-cache-registry, build-containers]
+    if: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr == 'false' }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - aeos-controller
+          - aeos-controller-migrate
+          - aeos-completions
+          - aeos-api
+          - aeos-dashboard
+          - aeos-broker
+          - aeos-broker-migrate
+          - aeos-mcp
+          - argo-workflows-exporter
+          - aeos-cli
+          - aeos-tools
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Login to Docker Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry-hostname }}
+          username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Aikido image scan
+        env:
+          IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/${{ matrix.image }}:${{ github.sha }}
+        run: |
+          docker pull "$IMAGE"
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD":/scan -w /scan \
+            aikidosecurity/local-scanner \
+            image-scan "$IMAGE" \
+            --apikey ${{ secrets.AIKIDO_API_KEY }} \
+            --fail-on critical \
+            --gating-result-output "aikido-findings-${{ matrix.image }}.json"
+
+      - name: Show findings
+        if: always()
+        run: |
+          f="aikido-findings-${{ matrix.image }}.json"
+          [ -f "$f" ] || { echo "No findings file produced."; exit 0; }
+          {
+            echo "### Aikido findings: ${{ matrix.image }}"
+            echo '```json'
+            cat "$f"
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$f"
+
+      - name: Upload findings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: aikido-findings-${{ matrix.image }}
+          path: "aikido-findings-${{ matrix.image }}.json"
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Cleanup local image
+        if: always()
+        env:
+          IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/${{ matrix.image }}:${{ github.sha }}
+        run: docker rmi "$IMAGE" 2>/dev/null || true
+
+  # Raise a GitHub issue per new critical container finding (create-or-dedup),
+  # replacing the old jFrog create-cve-issues flow. Runs on main pushes and all
+  # non-fork PRs so PR-introduced CVEs are tracked.
+  aikido-container-issues:
+    needs: [setup-container-cache-registry, aikido-container-scan]
+    if: always() && needs.setup-container-cache-registry.outputs.is-fork-pr == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Download Aikido findings
+        uses: actions/download-artifact@v8
+        with:
+          pattern: aikido-findings-*
+          path: aikido-findings
+          merge-multiple: true
+
+      - name: Create issues for new critical findings
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOURCE_REF: ${{ github.head_ref || github.ref_name }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(aikido-findings/*.json)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No findings artifacts; nothing to do."
+            exit 0
+          fi
+
+          gh label create security --color d73a4a --description "Security issue" 2>/dev/null || true
+          gh label create CVE --color b60205 --description "CVE / vulnerability" 2>/dev/null || true
+
+          declare -A SUMMARY IMAGES
+          for f in "${files[@]}"; do
+            img=$(basename "$f" .json | sed 's/^aikido-findings-//')
+            while IFS=$'\t' read -r sev summary; do
+              [ "$sev" = "CRITICAL" ] || continue
+              id=$(printf '%s' "$summary" | grep -oE 'CVE-[0-9]{4}-[0-9]+|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|AIKIDO-[0-9]+-[0-9]+' | head -1)
+              [ -n "$id" ] || id="$summary"
+              SUMMARY["$id"]="$summary"
+              IMAGES["$id"]="${IMAGES[$id]} $img"
+            done < <(jq -r '.issue_details[]? | [.aikido_severity, .summary] | @tsv' "$f")
+          done
+
+          if [ ${#SUMMARY[@]} -eq 0 ]; then
+            echo "No critical findings; nothing to do."
+            exit 0
+          fi
+
+          for id in "${!SUMMARY[@]}"; do
+            summary="${SUMMARY[$id]}"
+            images=$(printf '%s' "${IMAGES[$id]}" | tr ' ' '\n' | sort -u | grep -v '^$' | paste -sd ', ' -)
+            existing=$(gh issue list --state open --label CVE --search "in:title \"$id\"" --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              echo "Issue #$existing already open for $id — skipping"
+              continue
+            fi
+            body=$(printf 'Aikido detected a critical container vulnerability.\n\n**Finding:** %s\n**Severity:** CRITICAL\n**Affected image(s):** %s\n**Source ref:** %s\n**Detected by:** %s\n\nFix the dependency/base image, or triage the finding in the Aikido dashboard.' "$summary" "$images" "$SOURCE_REF" "$RUN_URL")
+            if gh issue create --title "[container-cve] $id" --label "security,CVE" --body "$body" >/dev/null; then
+              echo "Created issue for $id"
+            else
+              echo "Failed to create issue for $id"
+            fi
+          done
+
+  build-libs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.21"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache openapi-generator JAR
+        uses: actions/cache@v4
+        with:
+          path: lib/aeos-sdk/.openapi-generator-cli
+          key: openapi-generator-jar-${{ hashFiles('lib/aeos-sdk/openapitools.json') }}
+
+      - name: Build libraries
+        run: make libs-build-all
+
+      - name: Test libraries
+        run: make libs-test-all
+
+      - name: Upload library artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: out-libs-${{ github.sha }}
+          path: out/
+          retention-days: 30
+
+  e2e-aeos-cli:
+    needs: [setup-container-cache-registry, build-containers, build-aeos-cli]
+    if: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr == 'false' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/test-aeos-cli
+        with:
+          azure-openai-key: ${{ secrets.CICD_AZURE_OPENAI_KEY != '' && secrets.CICD_AZURE_OPENAI_KEY || 'xxxxxxxxxxx' }}
+          azure-openai-base-url: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL != '' &&  secrets.CICD_AZURE_OPENAI_BASE_URL || 'http://mock-llm.default.svc.cluster.local/v1' }}
+          model-type: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL && 'azure' || 'openai' }}
+          model-name: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL && 'gpt-4.1-mini' || 'gpt-4' }}
+          model-api-version: 2024-12-01-preview
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-hostname: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry-hostname }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+          aeos-image-tag: ${{ github.sha }}
+          is-fork-pr: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr }}
+
+  e2e-smoke-test:
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "false"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Deploy localhost-gateway
+        run: |
+          echo "=== Deploying localhost-gateway ==="
+          helm dependency build services/localhost-gateway/chart
+          # Install nginx-gateway-fabric CRDs from the chart dependency
+          CRD_TMP=$(mktemp -d)
+          tar -xzf services/localhost-gateway/chart/charts/nginx-gateway-fabric-*.tgz -C "$CRD_TMP" nginx-gateway-fabric/crds
+          kubectl apply -f "$CRD_TMP/nginx-gateway-fabric/crds/"
+          rm -rf "$CRD_TMP"
+          helm upgrade --install localhost-gateway services/localhost-gateway/chart \
+            --namespace aeos-system \
+            --create-namespace \
+            --wait \
+            --timeout=10m
+          
+          # Wait for gateway to be ready
+          echo "=== Waiting for gateway to be ready ==="
+          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=nginx-gateway-fabric -n aeos-system --timeout=120s
+          kubectl wait --for=condition=Programmed gateway/localhost-gateway -n aeos-system --timeout=120s
+
+      - name: Deploy aeos-api
+        run: |
+          echo "=== Deploying aeos-api ==="
+          helm upgrade --install aeos-api services/aeos-api/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-api" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Deploy aeos-dashboard
+        run: |
+          echo "=== Deploying dashboard ==="
+          helm upgrade --install aeos-dashboard services/aeos-dashboard/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-dashboard" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Verify deployment
+        run: |
+          echo "=== Checking deployment status ==="
+          echo "AEOS Controller:"
+          kubectl get pods -n aeos-system -l control-plane=aeos-controller || echo "Controller not found, showing all aeos-system pods:" && kubectl get pods -n aeos-system
+          echo "AEOS Services:"
+          kubectl get pods -n default -l app=aeos-api
+          kubectl get pods -n default -l app=aeos-dashboard
+          echo "Service endpoints:"
+          kubectl get svc -n default aeos-api aeos-dashboard
+
+      - name: Test endpoints
+        run: |
+          # Wait for pods to exist
+          echo "Waiting for pods to be scheduled..."
+          kubectl wait --for=condition=ready pod -l app=aeos-api -n default --timeout=120s || true
+          kubectl wait --for=condition=ready pod -l app=aeos-dashboard -n default --timeout=120s || true
+
+          # Test aeos-api service
+          echo
+          echo "=== Testing aeos-api service ==="
+          for i in $(seq 1 30); do
+            # Kill any existing port-forward on 8082
+            pkill -f "port-forward.*8082:80" 2>/dev/null || true
+            sleep 1
+
+            # Start fresh port-forward
+            kubectl port-forward -n default service/aeos-api 8082:80 &
+            sleep 3
+
+            if curl -sf --connect-timeout 5 --max-time 10 http://127.0.0.1:8082/health > /dev/null 2>&1; then
+              echo "aeos-api is ready (attempt $i/30)"
+              break
+            fi
+
+            echo "Waiting for aeos-api... ($i/30)"
+            if [ $i -eq 30 ]; then
+              echo "aeos-api failed to become ready"
+              kubectl logs -l app=aeos-api -n default --tail=50
+              exit 1
+            fi
+          done
+
+          echo "Testing API endpoints..."
+          curl -f --max-time 10 http://127.0.0.1:8082/health || (echo "API health check failed" && kubectl logs -l app=aeos-api -n default --tail=20 && exit 1)
+          curl -f --max-time 10 http://127.0.0.1:8082/ready || (echo "API ready check failed" && kubectl logs -l app=aeos-api -n default --tail=20 && exit 1)
+          curl -f --max-time 10 http://127.0.0.1:8082/v1/agents/ || (echo "Agents list endpoint failed" && kubectl logs -l app=aeos-api -n default --tail=20 && exit 1)
+          curl -f --max-time 10 http://127.0.0.1:8082/a2a/agents || (echo "A2A /agents endpoint failed" && kubectl logs -l app=aeos-api -n default --tail=20 && exit 1)
+          echo "aeos-api tests passed!"
+
+          # Test aeos-dashboard service
+          echo
+          echo "=== Testing aeos-dashboard service ==="
+          for i in $(seq 1 30); do
+            # Kill any existing port-forward on 3001
+            pkill -f "port-forward.*3001:3000" 2>/dev/null || true
+            sleep 1
+
+            # Start fresh port-forward
+            kubectl port-forward -n default service/aeos-dashboard 3001:3000 &
+            sleep 3
+
+            if curl -sf --connect-timeout 5 --max-time 10 http://127.0.0.1:3001/ > /dev/null 2>&1; then
+              echo "aeos-dashboard is ready (attempt $i/30)"
+              break
+            fi
+
+            echo "Waiting for aeos-dashboard... ($i/30)"
+            if [ $i -eq 30 ]; then
+              echo "aeos-dashboard failed to become ready"
+              kubectl logs -l app=aeos-dashboard -n default --tail=50
+              exit 1
+            fi
+          done
+
+          echo "Testing dashboard endpoint..."
+          curl -f --max-time 10 http://127.0.0.1:3001/ || (echo "Dashboard check failed" && kubectl logs -l app=aeos-dashboard -n default --tail=20 && exit 1)
+          echo "aeos-dashboard tests passed!"
+
+          # Cleanup
+          pkill -f "port-forward" 2>/dev/null || true
+          echo "Smoke test completed successfully!"
+
+
+  e2e-tests-standard:
+    name: E2E Standard (${{ matrix.storage-backend }})
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        storage-backend: [etcd, postgresql]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "true"
+          install-broker: "true"
+          storage-backend: ${{ matrix.storage-backend }}
+          prefetch-test-images: "true"
+          prefetch-argo-images: "true"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Install chainsaw
+        run: |
+          curl -s -L "https://github.com/kyverno/chainsaw/releases/download/${{ env.CHAINSAW_VERSION }}/chainsaw_linux_amd64.tar.gz" | \
+            tar xz -C /tmp
+          sudo mv /tmp/chainsaw /usr/local/bin/chainsaw
+          sudo chmod +x /usr/local/bin/chainsaw
+
+      - name: Run standard E2E tests
+        env:
+          E2E_TEST_AZURE_OPENAI_KEY: ${{ secrets.CICD_AZURE_OPENAI_KEY != '' && secrets.CICD_AZURE_OPENAI_KEY || 'xxxxxxxxxxx' }}
+          E2E_TEST_AZURE_OPENAI_BASE_URL: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL != '' &&  secrets.CICD_AZURE_OPENAI_BASE_URL || 'http://mock-llm.default.svc.cluster.local/v1' }}
+          AEOS_BROKER_IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-broker
+          AEOS_BROKER_IMAGE_TAG: ${{ github.sha }}
+          AEOS_MCP_IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-mcp
+          AEOS_MCP_IMAGE_TAG: ${{ github.sha }}
+          AEOS_DASHBOARD_IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-dashboard
+          AEOS_DASHBOARD_IMAGE_TAG: ${{ github.sha }}
+          AEOS_API_IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-api
+          AEOS_API_IMAGE_TAG: ${{ github.sha }}
+        run: |
+          cd tests
+          mkdir -p /tmp/chainsaw-report
+          if [ "${{ matrix.storage-backend }}" = "etcd" ]; then
+            chainsaw test --config .chainsaw.yaml --selector '!llm,!postgresql,!third-party-webhooks'
+          else
+            chainsaw test --config .chainsaw.yaml --selector '!llm,!etcd-only,!third-party-webhooks'
+          fi
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs
+
+      - name: Fail on apiserver panics
+        if: matrix.storage-backend == 'postgresql'
+        run: ./scripts/check-apiserver-panics.sh /tmp/cluster-logs
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-standard-${{ matrix.storage-backend }}-${{ github.sha }}
+          path: /tmp/cluster-logs
+          retention-days: 7
+
+      - uses: ./.github/actions/collect-coverage-e2e
+        with:
+          artifact-name: coverage-reports-standard-${{ matrix.storage-backend }}
+
+  # Separate from e2e-tests-standard because it needs policy.thirdPartyWebhooks.enabled=true,
+  # which the standard postgresql leg deliberately leaves off so its tests exercise the
+  # shipped default. Enabling it there would put every write in that leg on the webhook
+  # admission path.
+  e2e-tests-third-party-webhooks:
+    name: E2E Third-Party Webhooks (postgresql)
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          storage-backend: postgresql
+          enable-third-party-webhooks: "true"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Install chainsaw
+        run: |
+          curl -s -L "https://github.com/kyverno/chainsaw/releases/download/${{ env.CHAINSAW_VERSION }}/chainsaw_linux_amd64.tar.gz" | \
+            tar xz -C /tmp
+          sudo mv /tmp/chainsaw /usr/local/bin/chainsaw
+          sudo chmod +x /usr/local/bin/chainsaw
+
+      - name: Run third-party webhook E2E tests
+        run: |
+          cd tests
+          mkdir -p /tmp/chainsaw-report
+          chainsaw test --config .chainsaw.yaml --selector 'third-party-webhooks'
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs
+
+      - name: Fail on apiserver panics
+        run: ./scripts/check-apiserver-panics.sh /tmp/cluster-logs
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-third-party-webhooks-${{ github.sha }}
+          path: /tmp/cluster-logs
+          retention-days: 7
+
+  e2e-tests-llm:
+    name: E2E LLM (${{ matrix.storage-backend }})
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr == 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        storage-backend: [etcd, postgresql]
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "true"
+          storage-backend: ${{ matrix.storage-backend }}
+          prefetch-test-images: "true"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Install chainsaw and jq
+        run: |
+          curl -s -L "https://github.com/kyverno/chainsaw/releases/download/${{ env.CHAINSAW_VERSION }}/chainsaw_linux_amd64.tar.gz" | \
+            tar xz -C /tmp
+          sudo mv /tmp/chainsaw /usr/local/bin/chainsaw
+          sudo chmod +x /usr/local/bin/chainsaw
+          sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Warm up network connectivity
+        env:
+          AZURE_BASE_URL: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL }}
+          OPENAI_BASE_URL: ${{ secrets.CICD_OPENAI_BASE_URL || 'https://api.openai.com/v1' }}
+        run: |
+          echo "Warming up egress network paths to LLM providers..."
+          for i in {1..5}; do
+            echo "Attempt $i:"
+            azure_ok=1
+            if [ -n "$AZURE_BASE_URL" ]; then
+              azure_ok=0
+              if curl -s -m 10 -o /dev/null "$AZURE_BASE_URL"; then
+                echo "✓ Azure OpenAI reachable"
+                azure_ok=1
+              else
+                echo "✗ Azure OpenAI unreachable (will retry)"
+              fi
+            fi
+            openai_ok=0
+            if curl -s -m 10 -o /dev/null "$OPENAI_BASE_URL"; then
+              echo "✓ OpenAI reachable"
+              openai_ok=1
+            else
+              echo "✗ OpenAI unreachable (will retry)"
+            fi
+            if [ "$azure_ok" = 1 ] && [ "$openai_ok" = 1 ]; then
+              echo "Network warm-up complete - LLM providers reachable"
+              break
+            fi
+            sleep 3
+          done
+
+      - name: Run multi-provider LLM tests
+        env:
+          E2E_TEST_AZURE_OPENAI_KEY: ${{ secrets.CICD_AZURE_OPENAI_KEY }}
+          E2E_TEST_AZURE_OPENAI_BASE_URL: ${{ secrets.CICD_AZURE_OPENAI_BASE_URL }}
+          E2E_TEST_AZURE_OPENAI_API_VERSION: ${{ secrets.CICD_AZURE_OPENAI_API_VERSION || '2024-12-01-preview' }}
+          E2E_TEST_OPENAI_API_KEY: ${{ secrets.CICD_OPENAI_API_KEY }}
+          E2E_TEST_OPENAI_BASE_URL: ${{ secrets.CICD_OPENAI_BASE_URL || 'https://api.openai.com/v1' }}
+          AEOS_CLUSTER_MEMORY_IMAGE: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-cluster-memory
+          AEOS_CLUSTER_MEMORY_IMAGE_TAG: ${{ github.sha }}
+        run: |
+          cd tests
+          chmod +x llm-tests/run-multi-provider.sh
+          ./llm-tests/run-multi-provider.sh
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs
+
+      - name: Fail on apiserver panics
+        if: matrix.storage-backend == 'postgresql'
+        run: ./scripts/check-apiserver-panics.sh /tmp/cluster-logs
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-llm-${{ matrix.storage-backend }}-${{ github.sha }}
+          path: /tmp/cluster-logs
+          retention-days: 7
+
+      - uses: ./.github/actions/collect-coverage-e2e
+        with:
+          artifact-name: coverage-reports-llm-${{ matrix.storage-backend }}
+
+  e2e-ui-tests:
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "false"
+          install-broker: "true"
+          prefetch-argo-images: "true"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Deploy aeos-api
+        run: |
+          helm upgrade --install aeos-api services/aeos-api/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/aeos-api" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Deploy aeos-dashboard
+        run: |
+          helm upgrade --install aeos-dashboard services/aeos-dashboard/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/aeos-dashboard" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Wait for services to be ready
+        run: |
+          kubectl wait --for=condition=ready pod -l app=aeos-api -n default --timeout=120s
+          kubectl wait --for=condition=ready pod -l app=aeos-dashboard -n default --timeout=120s
+          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=aeos-broker -n default --timeout=120s
+
+      - name: Update Argo Workflows dependencies
+        run: |
+          cd services/argo-workflows/chart
+          helm dependency update
+          cd ../../..
+
+      - name: Deploy Argo Workflows
+        run: |
+          helm upgrade --install argo-workflows services/argo-workflows/chart \
+            --namespace default \
+            --create-namespace \
+            --set minio.enabled=false \
+            --wait \
+            --timeout=5m
+
+      - name: Wait for Argo Workflows to be ready
+        run: |
+          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=argo-workflows-server -n default --timeout=120s
+          kubectl wait --for=condition=ready pod -l app=workflow-controller -n default --timeout=120s
+
+      - name: Configure Argo Workflows RBAC
+        run: |
+          kubectl apply -f - <<EOF
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: argo-workflow
+            namespace: default
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: argo-workflow-extended
+          rules:
+          - apiGroups: [""]
+            resources: ["pods", "pods/log"]
+            verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
+          - apiGroups: ["argoproj.io"]
+            resources: ["workflows", "workflows/finalizers", "workflowtemplates", "workflowtaskresults"]
+            verbs: ["get", "list", "watch", "update", "patch", "create", "delete"]
+          - apiGroups: ["aeos.pankajpatel-123.github.io"]
+            resources: ["queries", "models", "agents"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: argo-workflow-extended-binding
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: argo-workflow-extended
+          subjects:
+          - kind: ServiceAccount
+            name: argo-workflow
+            namespace: default
+          EOF
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: 'pip'
+          cache-dependency-path: tests/pytest/ui-tests/requirements.txt
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ hashFiles('tests/pytest/ui-tests/requirements.txt') }}
+
+      - name: Install UI test dependencies
+        run: |
+          cd tests/pytest/ui-tests
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Install mock-llm
+        run: |
+          for resource in deployment service serviceaccount configmap role rolebinding secret; do
+            kubectl delete $resource mock-llm -n default --ignore-not-found
+          done
+          for resource in clusterrole clusterrolebinding; do
+            kubectl delete $resource mock-llm --ignore-not-found
+          done
+          helm upgrade --install mock-llm oci://ghcr.io/dwmkerr/charts/mock-llm \
+            --version 0.1.28 \
+            --namespace default \
+            --values tests/pytest/ui-tests/mock-llm-values.yaml \
+            --wait --timeout=120s
+
+      - name: Start port-forwarding
+        run: |
+          kubectl port-forward svc/aeos-dashboard 3274:3000 &
+          kubectl port-forward svc/argo-workflows-server 8081:2746 &
+          sleep 5
+          curl -s -o /dev/null -w "%{http_code}" http://localhost:3274 || echo "Dashboard connectivity check"
+
+      - name: Run UI tests
+        run: |
+          cd tests/pytest/ui-tests
+          mkdir -p screenshots
+          pytest tests/ -n 3 --dist loadgroup --reruns 1 -v --tb=short --log-cli-level=INFO
+
+      - name: Upload test screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-test-screenshots-${{ github.sha }}
+          path: tests/pytest/ui-tests/screenshots/
+          retention-days: 7
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-ui-${{ github.sha }}
+          path: /tmp/cluster-logs
+          retention-days: 7
+
+  e2e-cli-tests:
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "false"
+          install-broker: "true"
+
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build and install aeos-cli
+        run: |
+          cd tools/aeos-cli
+          npm ci
+          npm run build
+          npm install -g .
+
+      - name: Deploy aeos-api
+        run: |
+          helm upgrade --install aeos-api services/aeos-api/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/aeos-api" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Deploy aeos-mcp
+        run: |
+          helm upgrade --install aeos-mcp services/aeos-mcp/chart \
+            --namespace default \
+            --create-namespace \
+            --set app.image.repository="${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}/aeos-mcp" \
+            --set app.image.tag="${{ github.sha }}" \
+            --set app.image.pullPolicy="Always" \
+            --wait \
+            --timeout=5m
+
+      - name: Wait for services to be ready
+        run: |
+          kubectl wait --for=condition=available -n aeos-system --timeout=300s deployment/aeos-controller
+          kubectl wait --for=condition=ready pod -l app=aeos-api -n default --timeout=120s
+          kubectl wait --for=condition=ready pod -l app=aeos-mcp -n default --timeout=120s
+
+      - name: Deploy localhost-gateway
+        run: |
+          helm dependency build services/localhost-gateway/chart
+          # Install nginx-gateway-fabric CRDs from the chart dependency
+          CRD_TMP=$(mktemp -d)
+          tar -xzf services/localhost-gateway/chart/charts/nginx-gateway-fabric-*.tgz -C "$CRD_TMP" nginx-gateway-fabric/crds
+          kubectl apply -f "$CRD_TMP/nginx-gateway-fabric/crds/"
+          rm -rf "$CRD_TMP"
+          helm upgrade --install localhost-gateway services/localhost-gateway/chart \
+            --namespace aeos-system \
+            --create-namespace \
+            --wait \
+            --timeout=10m
+          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=nginx-gateway-fabric -n aeos-system --timeout=120s
+          kubectl wait --for=condition=Programmed gateway/localhost-gateway -n aeos-system --timeout=120s
+
+      - name: Install mock-llm
+        run: |
+          for resource in deployment service serviceaccount configmap role rolebinding secret; do
+            kubectl delete $resource mock-llm -n default --ignore-not-found
+          done
+          for resource in clusterrole clusterrolebinding; do
+            kubectl delete $resource mock-llm --ignore-not-found
+          done
+          helm upgrade --install mock-llm oci://ghcr.io/dwmkerr/charts/mock-llm \
+            --version 0.1.28 \
+            --namespace default \
+            --values tests/pytest/cli-tests/mock-llm-values.yaml \
+            --wait --timeout=120s
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install CLI test dependencies
+        run: |
+          pip install -r tests/pytest/cli-tests/requirements.txt
+
+      - name: Run CLI tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests/pytest/cli-tests
+        run: |
+          cd tests/pytest/cli-tests/tests
+          pytest . -n 3 --dist loadscope -v --tb=short --log-cli-level=INFO -m "not executor"
+
+      - name: Upload CLI test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-test-logs-${{ github.sha }}
+          path: tests/pytest/cli-tests/tests/*.log
+          retention-days: 7
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-cli-${{ github.sha }}
+          path: /tmp/cluster-logs
+          retention-days: 7
+
+  e2e-executor-tests:
+    needs: [setup-container-cache-registry, build-containers]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.setup-container-cache-registry.outputs.is-fork-pr == 'false' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-e2e
+        with:
+          aeos-image-tag: ${{ github.sha }}
+          install-coverage: "false"
+          ci-cache-registry: ${{ needs.setup-container-cache-registry.outputs.ci-cache-registry }}
+          ci-cache-registry-username: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_USERNAME || github.actor }}
+          ci-cache-registry-password: ${{ secrets.DOCKER_CICD_CACHE_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Install mock-llm
+        run: |
+          for resource in deployment service serviceaccount configmap role rolebinding secret; do
+            kubectl delete $resource mock-llm -n default --ignore-not-found
+          done
+          for resource in clusterrole clusterrolebinding; do
+            kubectl delete $resource mock-llm --ignore-not-found
+          done
+          helm upgrade --install mock-llm oci://ghcr.io/dwmkerr/charts/mock-llm \
+            --version 0.1.28 \
+            --namespace default \
+            --values tests/pytest/cli-tests/mock-llm-values.yaml \
+            --wait --timeout=120s
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install executor test dependencies
+        run: |
+          pip install -r tests/pytest/cli-tests/requirements.txt
+
+      - name: Deploy executor-openai-responses
+        run: |
+          helm upgrade --install executor-openai-responses \
+            oci://ghcr.io/mckinsey/agents-at-scale-marketplace/charts/executor-openai-responses \
+            --version 0.1.3 \
+            --namespace default \
+            --set app.image.pullPolicy=Always \
+            --wait \
+            --timeout=5m
+          kubectl set env deployment/executor-openai-responses \
+            -n default \
+            OPENAI_API_KEY="mock-api-key" \
+            OPENAI_BASE_URL="http://mock-llm.default.svc.cluster.local:6556/v1"
+          kubectl rollout status deployment/executor-openai-responses \
+            -n default --timeout=2m
+
+      - name: Diagnose executor pod
+        run: |
+          echo "=== Executor pod env vars ==="
+          kubectl exec -n default deployment/executor-openai-responses -- env | grep -E "OPENAI|HOST|PORT" || true
+          echo "=== Executor pod logs ==="
+          kubectl logs -n default deployment/executor-openai-responses --tail=50 || true
+
+      - name: Port-forward executor service
+        run: |
+          kubectl port-forward -n default svc/executor-openai-responses 18080:8000 &
+          sleep 3
+
+      - name: Run executor E2E tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests/pytest/cli-tests
+          EXECUTOR_URL: http://localhost:18080/execute
+        run: |
+          cd tests/pytest/cli-tests/tests
+          pytest test_responses.py -n auto --dist loadscope -v --tb=short --log-cli-level=INFO
+
+      - name: Upload executor test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: executor-test-logs-${{ github.sha }}
+          path: tests/pytest/cli-tests/tests/*.log
+          retention-days: 7
+
+      - name: Collect cluster logs
+        if: always()
+        run: kubectl cluster-info dump --all-namespaces --output-directory=/tmp/cluster-logs-executor
+
+      - name: Upload cluster logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cluster-logs-executor-${{ github.sha }}
+          path: /tmp/cluster-logs-executor
+          retention-days: 7
+
+  build-charts:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        chart:
+          # Package only the essential charts.
+          - { name: aeos-controller, path: aeos/dist/chart }
+          - { name: aeos-apiserver, path: aeos/dist/chart-apiserver }
+          - { name: aeos-completions, path: aeos/executors/completions/chart }
+          - { name: aeos-api, path: services/aeos-api/chart }
+          - { name: aeos-dashboard, path: services/aeos-dashboard/chart }
+          - { name: aeos-mcp, path: services/aeos-mcp/chart }
+          - { name: aeos-broker, path: services/aeos-broker/chart }
+          - { name: localhost-gateway, path: services/localhost-gateway/chart }
+          - { name: aeos-tenant, path: charts/aeos-tenant }
+          - { name: argo-workflows, path: services/argo-workflows/chart }
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: "3.14.0"
+
+      - name: Lint and Package ${{ matrix.chart.name }}
+        run: |
+          cd ${{ matrix.chart.path }}
+          helm dependency update
+          helm lint .
+          helm package .
+
+      - name: Upload ${{ matrix.chart.name }} Chart
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.chart.name }}-${{ github.sha }}
+          path: ${{ matrix.chart.path }}/${{ matrix.chart.name }}-*.tgz
+          retention-days: 30
+
+  build-aeos-cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Build AEOS CLI
+        run: |
+          cd tools/aeos-cli
+          npm ci
+          npm run build
+
+      - name: Run tests and collect coverage
+        run: |
+          cd tools/aeos-cli
+          npm test
+
+      - uses: ./.github/actions/collect-coverage
+        with:
+          source-path: tools/aeos-cli/artifacts/coverage/
+          artifact-folder: aeos-cli/unit-tests
+          artifact-suffix: aeos-cli-unit
+
+      - name: Create NPM package tarball
+        run: |
+          cd tools/aeos-cli
+          # Create a tarball that can be installed with npm install
+          npm pack
+
+          # Create output directory
+          mkdir -p ../../out
+
+          # Move the tarball to a standard location
+          mv pankajpatel-123-aeos-*.tgz ../../out/aeos-cli.tgz
+
+          echo "Created installable aeos-cli package:"
+          ls -la ../../out/aeos-cli.tgz
+
+      - name: Upload AEOS CLI Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aeos-cli-${{ github.sha }}
+          path: out/aeos-cli.tgz
+          retention-days: 30
+
+  report-coverage:
+    needs:
+      [
+        build-containers,
+        e2e-smoke-test,
+        e2e-tests-standard,
+
+        e2e-ui-tests,
+        e2e-cli-tests,
+        build-and-test-aeos,
+        build-and-test-services,
+        integration-test-postgresql,
+        build-charts,
+        build-aeos-cli,
+      ]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Go for coverage tools
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.9"
+          # Coverage tooling only; no project build, so module caching has no value here.
+          cache: false
+
+      - name: Install Python coverage tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install coverage
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-*
+          path: coverage-artifacts
+
+      - name: Generate coverage report
+        run: |
+          echo "=== Coverage Report Summary ==="
+          echo
+
+          # Enumerate through all coverage artifacts
+          for artifact_dir in coverage-artifacts/*; do
+            if [ -d "$artifact_dir" ]; then
+              artifact_name=$(basename "$artifact_dir")
+              echo "$artifact_name:"
+
+              # Check for Go coverage files
+              if find "$artifact_dir" -name "*.out" | grep -q .; then
+                coverage_file=$(find "$artifact_dir" -name "*.out" | head -1)
+                echo "  Processing Go coverage file: $(basename "$coverage_file")"
+                go tool cover -func="$coverage_file" 2>/dev/null | tail -1 || echo "  Go coverage processing failed (best effort)"
+              # Check for Python coverage files
+              elif find "$artifact_dir" -name ".coverage" | grep -q .; then
+                coverage_file=$(find "$artifact_dir" -name ".coverage" | head -1)
+                coverage_dir=$(dirname "$coverage_file")
+                (cd "$coverage_dir" && coverage report --show-missing) || echo "  Python coverage report failed"
+              else
+                echo "  No recognized coverage files found"
+              fi
+              echo
+            fi
+          done
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v6
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          directory: ./coverage-artifacts
+          fail_ci_if_error: false
+          verbose: true
+          flags: aeos-cli,combined-coverage
+
+  check-release:
+    needs:
+      [
+        build-containers,
+        e2e-smoke-test,
+        e2e-tests-standard,
+
+        e2e-ui-tests,
+        e2e-cli-tests,
+        e2e-aeos-cli,
+        e2e-tests-llm,
+        e2e-tests-third-party-webhooks,
+        aikido-container-scan,
+        build-and-test-aeos,
+        build-and-test-services,
+        integration-test-postgresql,
+        build-charts,
+        build-aeos-cli,
+      ]
+    runs-on: ubuntu-24.04
+    outputs:
+      released: ${{ steps.release-please.outputs.release_created }}
+      tag: ${{ steps.release-please.outputs.tag_name }}
+      release_type: ${{ steps.release-type.outputs.type }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-tags: true
+
+      - name: Skip Release (Running Locally)
+        if: ${{ env.ACT }}
+        run: |
+          echo "ℹ️  Skipping release when running locally with 'act'"
+          echo "   Release creation requires GitHub tokens that are not available locally"
+
+      # The custom release flow (prepare-release.yaml -> release-on-merge.yaml)
+      # merges a "release: vX.Y.Z" commit and handles the stable release itself.
+      # Skip release-please on that commit so it does not race / double-release.
+      - name: Detect custom release merge
+        id: guard
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' }}
+        run: |
+          MSG=$(git log -1 --format=%s)
+          if [[ "$MSG" =~ ^release:\ v[0-9]+\.[0-9]+\.[0-9]+([[:space:]].*)?$ ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Custom release merge detected ('$MSG'); release-please skipped (release-on-merge.yaml handles it)."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Determine release type
+        id: release-type
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.guard.outputs.skip != 'true' }}
+        run: |
+          VERSION=$(jq -r '."."' .github/release-please-manifest.json)
+
+          # Extract base version (remove -rc or -rc.* suffix if present)
+          BASE_VERSION="${VERSION%-rc*}"
+
+          echo "Manifest version: $VERSION"
+          echo "Base version: $BASE_VERSION"
+
+          # Promotion scenario:
+          # 1. Manifest version is stable (no -rc suffix)
+          # 2. RC tags exist for this version (v0.1.60-rc*)
+          # 3. Stable tag doesn't exist yet (v0.1.60)
+          RC_TAGS=$(git tag --list "v${BASE_VERSION}-rc*" | head -1)
+          STABLE_TAG=$(git tag --list "v${BASE_VERSION}" | head -1)
+
+          echo "RC tags for v${BASE_VERSION}: $RC_TAGS"
+          echo "Stable tag v${BASE_VERSION}: $STABLE_TAG"
+
+          if [[ "$VERSION" != *-rc* && -n "$RC_TAGS" && -z "$STABLE_TAG" ]]; then
+            echo "config=.github/release-please-config.json" >> $GITHUB_OUTPUT
+            echo "type=stable" >> $GITHUB_OUTPUT
+            echo "release_as=${BASE_VERSION}" >> $GITHUB_OUTPUT
+            echo "Promotion detected: RC tags exist for v${BASE_VERSION}, releasing stable"
+          else
+            CONFIG=.github/release-please-config-rc.json
+            echo "config=$CONFIG" >> $GITHUB_OUTPUT
+            echo "type=rc" >> $GITHUB_OUTPUT
+            if [[ "$VERSION" != *-rc* ]]; then
+              # New cycle starting from a stable manifest: force the next MINOR as
+              # the RC base so every scheduled release bumps the minor, even a
+              # fix-only cycle. Patches are reserved for hotfix-release.yaml.
+              IFS='.' read -r MA MI _ <<< "$VERSION"
+              NEXT="${MA}.$((MI + 1)).0-rc"
+              tmp=$(mktemp); jq --arg v "$NEXT" '. + {"release-as": $v}' "$CONFIG" > "$tmp" && mv "$tmp" "$CONFIG"
+              echo "release_as=${NEXT}" >> $GITHUB_OUTPUT
+              echo "New cycle: forcing RC base ${NEXT} (minor bump)"
+            else
+              echo "Mid-cycle: prerelease strategy cycles the rc number"
+            fi
+          fi
+
+      - name: Create Release
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.guard.outputs.skip != 'true' }}
+        uses: googleapis/release-please-action@v4
+        id: release-please
+        with:
+          manifest-file: .github/release-please-manifest.json
+          config-file: ${{ steps.release-type.outputs.config || '.github/release-please-config-rc.json' }}
+          target-branch: main
+          release-as: ${{ steps.release-type.outputs.release_as || '' }}
+
+  release-libs:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+      
+      - name: Download library artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: out-libs-${{ github.sha }}
+          path: ./
+
+      - name: Attach libraries to release
+        run: |
+          RELEASE_TAG="${{ needs.check-release.outputs.tag }}"
+          echo "Attaching libraries to release: $RELEASE_TAG"
+
+          # List what we downloaded
+          echo "Files in out directory:"
+          find . -type f -name "*.whl" || echo "No .whl files found"
+
+          # Upload wheel files with their original names (versions already embedded)
+          find . -name "*.whl" -type f | while read wheel; do
+            if [ -f "$wheel" ]; then
+              filename=$(basename "$wheel")
+              echo "Uploading $wheel as $filename"
+              gh release upload "$RELEASE_TAG" "$wheel" || { echo "Failed to upload $wheel"; exit 1; }
+            fi
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+
+  release-charts:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' }}
+    strategy:
+      matrix:
+        chart:
+          - aeos-controller
+          - aeos-apiserver
+          - aeos-completions
+          - aeos-api
+          - aeos-dashboard
+          - aeos-mcp
+          - aeos-broker
+          - localhost-gateway
+          - aeos-tenant
+          - argo-workflows
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download ${{ matrix.chart }} artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.chart }}-${{ github.sha }}
+          path: ./
+
+      - name: Attach ${{ matrix.chart }} to release
+        run: |
+          RELEASE_TAG="${{ needs.check-release.outputs.tag }}"
+          gh release upload "$RELEASE_TAG" ${{ matrix.chart }}-*.tgz
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  release-aeos-cli:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download aeos-cli artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: aeos-cli-${{ github.sha }}
+          path: ./
+
+      - name: Attach aeos-cli to release
+        run: |
+          RELEASE_TAG="${{ needs.check-release.outputs.tag }}"
+          echo "Attaching aeos-cli to release: $RELEASE_TAG"
+
+          # List what we downloaded
+          echo "AEOS CLI files:"
+          ls -la aeos-cli.tgz || echo "No aeos-cli package found"
+
+          # Upload aeos-cli tarball to release
+          if [ -f "aeos-cli.tgz" ]; then
+            echo "Uploading aeos-cli.tgz"
+            gh release upload "$RELEASE_TAG" "aeos-cli.tgz" || echo "Failed to upload aeos-cli.tgz (may already exist)"
+            echo "✅ aeos-cli package attached to release"
+          else
+            echo "❌ aeos-cli.tgz not found"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  release-faeos:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # Needed for goreleaser changelog
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.9"
+          # goreleaser builds tools/faeos; cache against its go.sum.
+          cache-dependency-path: tools/faeos/go.sum
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: latest
+          args: release --clean --skip=publish
+          workdir: ./tools/faeos
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ needs.check-release.outputs.tag }}
+
+      - name: Upload faeos binaries to release
+        run: |
+          RELEASE_TAG="${{ needs.check-release.outputs.tag }}"
+          echo "Attaching faeos binaries to release: $RELEASE_TAG"
+
+          # Upload all generated archives
+          find ./tools/faeos/dist -name "*.tar.gz" -o -name "*.zip" | while read archive; do
+            echo "Uploading $(basename "$archive")"
+            gh release upload "$RELEASE_TAG" "$archive" --clobber
+          done
+
+          # Upload checksums file
+          if [ -f "./tools/faeos/dist/checksums.txt" ]; then
+            gh release upload "$RELEASE_TAG" "./tools/faeos/dist/checksums.txt" --clobber
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  run-deploy-workflow:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+      
+      - name: Trigger Deploy workflow for release
+        run: |
+          if [[ "${{ needs.check-release.outputs.release_type }}" == "stable" ]]; then
+            IS_STABLE=true
+          else
+            IS_STABLE=false
+          fi
+
+          gh workflow run deploy.yml \
+            --field aeos_version="${{ needs.check-release.outputs.tag }}" \
+            --field deploy_containers=true \
+            --field deploy_containers_to_latest=${IS_STABLE} \
+            --field deploy_to_pages=${IS_STABLE} \
+            --field deploy_to_npm=${IS_STABLE} \
+            --field deploy_helm_chart=true \
+            --field deploy_to_pypi=${IS_STABLE}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  verify-aeos-installation:
+    needs: [check-release, release-charts, release-aeos-cli]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && github.ref == 'refs/heads/main' && needs.check-release.outputs.release_type == 'stable' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-k3s
+        with:
+          metrics-enabled: false
+          traefik-enabled: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install published aeos-cli from npm
+        run: |
+          RELEASE_TAG="${{ needs.check-release.outputs.tag }}"
+          echo "Installing aeos-cli@${RELEASE_TAG} from npm registry..."
+          npm install -g @pankajpatel-123/aeos@${RELEASE_TAG}
+          aeos --version
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install test dependencies
+        run: |
+          pip install -r tests/pytest/ui-tests/requirements.txt
+
+      - name: Run complete AEOS workflow installation test
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests/pytest
+        run: |
+          cd tests/pytest
+          pytest test_complete_aeos_workflow.py -v --tb=short
+
+      - name: Upload verification test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: aeos-installation-verification-logs-${{ github.sha }}
+          path: tests/pytest/*.log
+          retention-days: 7
+
+  bootstrap-next-rc-cycle:
+    needs: [check-release]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.check-release.outputs.released && needs.check-release.outputs.release_type == 'stable' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Calculate next version
+        id: next-version
+        run: |
+          TAG="${{ needs.check-release.outputs.tag }}"
+          VERSION="${TAG#v}"
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          NEXT_PATCH=$((PATCH + 1))
+          NEXT_VERSION="${MAJOR}.${MINOR}.${NEXT_PATCH}"
+
+          echo "current=$VERSION" >> $GITHUB_OUTPUT
+          echo "next=$NEXT_VERSION" >> $GITHUB_OUTPUT
+          echo "Stable release: $VERSION → Next version: $NEXT_VERSION"
+
+      - name: Check for existing bootstrap PR
+        id: check-pr
+        run: |
+          BRANCH="bootstrap/${{ steps.next-version.outputs.next }}"
+          EXISTING_PR=$(gh pr list --base main --head "$BRANCH" --json number --jq '.[0].number')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Bootstrap PR #${EXISTING_PR} already exists"
+            echo "exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+          fi
+
+          if git ls-remote --heads origin "$BRANCH" | grep -q "$BRANCH"; then
+            echo "Deleting orphaned branch $BRANCH"
+            git push origin --delete "$BRANCH" || true
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create bootstrap branch and PR
+        if: ${{ steps.check-pr.outputs.exists == 'false' }}
+        run: |
+          NEXT="${{ steps.next-version.outputs.next }}"
+          BRANCH="bootstrap/${NEXT}"
+
+          git checkout -b "$BRANCH"
+
+          # Clean up release-as from both configs (don't update manifest - release-please calculates version from tags)
+          if jq -e 'has("release-as")' .github/release-please-config.json > /dev/null 2>&1; then
+            jq 'del(."release-as")' .github/release-please-config.json > tmp.json
+            mv tmp.json .github/release-please-config.json
+          fi
+          if jq -e 'has("release-as")' .github/release-please-config-rc.json > /dev/null 2>&1; then
+            jq 'del(."release-as")' .github/release-please-config-rc.json > tmp.json
+            mv tmp.json .github/release-please-config-rc.json
+          fi
+
+          # Clean up last-release-sha (added during promotion to anchor stable notes - issue #2655)
+          if jq -e 'has("last-release-sha")' .github/release-please-config.json > /dev/null 2>&1; then
+            jq 'del(."last-release-sha")' .github/release-please-config.json > tmp.json
+            mv tmp.json .github/release-please-config.json
+          fi
+          if jq -e 'has("last-release-sha")' .github/release-please-config-rc.json > /dev/null 2>&1; then
+            jq 'del(."last-release-sha")' .github/release-please-config-rc.json > tmp.json
+            mv tmp.json .github/release-please-config-rc.json
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "chore: bootstrap v$NEXT RC cycle after v${{ steps.next-version.outputs.current }} stable release"
+          git push origin "$BRANCH"
+
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore: bootstrap v$NEXT development cycle" \
+            --body "## Summary
+
+          Bootstraps the next development cycle after stable release v${{ steps.next-version.outputs.current }}.
+
+          ### What this PR does
+          - Cleans up \`release-as\` and \`last-release-sha\` from config files
+
+          ### What happens when merged
+          - Release-please will create v${NEXT}-rc from conventional commits
+          - Subsequent releases: v${NEXT}-rc.1 → rc.2 → ... → v${NEXT} (stable)
+
+          ---
+          **Previous Stable:** v${{ steps.next-version.outputs.current }}
+          **Next Version:** $NEXT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

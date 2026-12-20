@@ -1,0 +1,423 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      aeos_version:
+        description: 'AEOS version to deploy (e.g. "v0.1.19", blank for latest)'
+        required: false
+        type: string
+        default: ''
+      deploy_containers:
+        description: 'Deploy multi-arch containers to registry'
+        required: false
+        type: boolean
+        default: false
+      deploy_containers_to_latest:
+        description: 'Deploy containers to "latest" tag'
+        required: false
+        type: boolean
+        default: false
+      deploy_to_distribution_environment:
+        description: 'Deploy to distribution environment'
+        required: false
+        type: boolean
+        default: false
+      deploy_to_pages:
+        description: 'Deploy documentation to GitHub Pages'
+        required: false
+        type: boolean
+        default: false
+      deploy_to_npm:
+        description: 'Deploy AEOS CLI to NPM registry'
+        required: false
+        type: boolean
+        default: false
+      deploy_helm_chart:
+        description: 'Deploy Helm charts to container registry'
+        required: false
+        type: boolean
+        default: false
+      deploy_to_pypi:
+        description: 'Deploy Python packages to PyPI registry'
+        required: false
+        type: boolean
+        default: false
+      source_ref:
+        description: 'Commit/ref to BUILD from (blank = the version tag''s commit). Used by promotion to build a tested RC commit as the stable version.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+  pages: write
+  id-token: write
+
+jobs:
+  resolve_version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      clean_version: ${{ steps.resolve.outputs.clean_version }}
+      sha: ${{ steps.build_sha.outputs.sha }}
+      has_version: ${{ steps.resolve.outputs.has_version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve AEOS version
+        id: resolve
+        uses: ./.github/actions/resolve-version
+        with:
+          aeos_version: ${{ github.event.inputs.aeos_version }}
+
+      - name: Pick build SHA (source_ref override for promotion)
+        id: build_sha
+        run: |
+          if [ -n "${{ github.event.inputs.source_ref }}" ]; then
+            echo "sha=${{ github.event.inputs.source_ref }}" >> "$GITHUB_OUTPUT"
+            echo "Building from source_ref ${{ github.event.inputs.source_ref }} (publishing as ${{ steps.resolve.outputs.version }})"
+          else
+            echo "sha=${{ steps.resolve.outputs.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: [resolve_version]
+    if: ${{ inputs.deploy_containers }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - path: aeos
+            image: aeos-controller
+          - path: aeos
+            image: aeos-controller-migrate
+            dockerfile: Dockerfile.migrate
+          - path: aeos
+            image: aeos-completions
+            dockerfile: Dockerfile.completions
+          - path: services/aeos-api
+            image: aeos-api
+            prebuild: "make aeos-api-deps && mkdir -p services/aeos-api/aeos-api/out && cp out/aeos-sdk/py-sdk/dist/aeos_sdk-*.whl services/aeos-api/aeos-api/out/"
+          - path: services/aeos-dashboard
+            image: aeos-dashboard
+            prebuild: "make aeos-dashboard-deps"
+          - path: services/aeos-mcp
+            image: aeos-mcp
+            prebuild: "make aeos-mcp-deps && mkdir -p services/aeos-mcp/aeos-mcp/out && cp out/aeos-sdk/py-sdk/dist/aeos_sdk-*.whl services/aeos-mcp/aeos-mcp/out/"
+          - path: services/argo-workflows/exporter
+            image: argo-workflows-exporter
+          - path: services/aeos-broker/aeos-broker
+            image: aeos-broker
+          - path: services/aeos-broker/aeos-broker
+            image: aeos-broker-migrate
+            dockerfile: Dockerfile.migrate
+          - path: tools/aeos-cli
+            image: aeos-cli
+            prebuild: "make aeos-cli-build"
+          - path: images/aeos-tools
+            image: aeos-tools
+            prebuild: "make aeos-cli-build && cp -r tools aeos images/aeos-tools/"
+    steps:
+      - name: Validate version tag exists
+        run: |
+          if [ "${{ needs.resolve_version.outputs.has_version }}" != "true" ]; then
+            echo "Error: Version tag is required for container deployment but does not exist"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve_version.outputs.sha }}
+
+      # Promotion: source_ref is an RC commit whose files carry the RC version.
+      # Stamp the stable version so built artifacts (Go ldflags VERSION, bundled
+      # aeos-sdk wheel, etc.) carry the published version while using RC code.
+      - name: Stamp published version onto source
+        if: ${{ github.event.inputs.source_ref != '' }}
+        run: |
+          # source_ref (RC commit) predates the release tooling; fetch the stamp
+          # script from main before running it against the RC checkout.
+          git fetch origin main --depth 1
+          git checkout origin/main -- scripts/stamp-version.sh
+          bash scripts/stamp-version.sh "${{ needs.resolve_version.outputs.clean_version }}"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.21"
+
+      - name: Build libraries
+        run: make libs-build-all
+
+
+      - name: Login to Docker Registry
+        uses: docker/login-action@v3
+        with:
+          # Default registry: ghcr.io/pankajpatel-123/agentic-engineering-os (includes repo name for GHCR access control)
+          registry: ${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}
+          username: ${{ secrets.DOCKER_REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.DOCKER_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch containers
+        uses: ./.github/actions/build-image
+        with:
+          path: ${{ matrix.path }}
+          image: ${{ matrix.image }}
+          tag: ${{ needs.resolve_version.outputs.clean_version }}
+          registry: ${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          prebuild: ${{ matrix.prebuild }}
+          dockerfile: ${{ matrix.dockerfile || 'Dockerfile' }}
+      
+      - name: Push to "latest" tag
+        if: ${{ inputs.deploy_containers_to_latest }}
+        run: |
+          REGISTRY="${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}"
+          IMAGE="${{ matrix.image }}"
+          VERSION="${{ needs.resolve_version.outputs.clean_version }}"
+          
+          echo "Tagging and pushing $REGISTRY/$IMAGE:$VERSION as 'latest'"
+          docker buildx imagetools create \
+            --tag "$REGISTRY/$IMAGE:latest" \
+            "$REGISTRY/$IMAGE:$VERSION"
+
+  deploy-to-distribution-environment:
+    needs: [resolve_version]
+    if: ${{ inputs.deploy_to_distribution_environment }}
+    # This is the specific runner which is needed to authenticate to Platform
+    # McKinsey for the Aeos deployment.
+    runs-on: gh-larger-linux-mini
+    steps:
+      - name: Validate version tag exists
+        run: |
+          if [ "${{ needs.resolve_version.outputs.has_version }}" != "true" ]; then
+            echo "Error: Version tag is required for distribution environment deployment but does not exist"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+      
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: '3.14.0'
+
+      - name: Validate deployment secrets
+        run: |
+          [ -z "${{ secrets.DEPLOY_CLUSTER_LOGIN_URL }}" ] && { echo "error: DEPLOY_CLUSTER_LOGIN_URL secret required"; exit 1; }
+          [ -z "${{ secrets.DEPLOY_CLUSTER_IDP_ISSUER_URL }}" ] && { echo "error: DEPLOY_CLUSTER_IDP_ISSUER_URL secret required"; exit 1; }
+
+      - name: Setup kubeconfig for Distribution Environment
+        uses: ./.github/actions/kubernetes/generate-kubeconfig-using-github-oidc
+        with:
+          cluster_login_url: ${{ secrets.DEPLOY_CLUSTER_LOGIN_URL }}
+          idp_issuer_url: ${{ secrets.DEPLOY_CLUSTER_IDP_ISSUER_URL }}
+          kubectl_version: v1.28.0
+
+      - name: Deploy AEOS Controller Helm Chart
+        uses: ./.github/actions/deploy-aeos-helmchart
+        with:
+          version: ${{ needs.resolve_version.outputs.version }}
+          clean_version: ${{ needs.resolve_version.outputs.clean_version }}
+          namespace: aeos-system
+          image_repository: ${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}/aeos-controller
+          image_tag: ${{ needs.resolve_version.outputs.clean_version }}
+          service_account_name: aeos-controller
+          container_registry_server: ${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}
+          container_registry_username: ${{ secrets.DOCKER_REGISTRY_USERNAME || github.actor }}
+          container_registry_password: ${{ secrets.DOCKER_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+          rbac_enable: "false"
+          timeout: "5m"
+          install_cert_manager: "false"
+          install_gateway_api: "false"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  deploy-helm-charts:
+    needs: [resolve_version, deploy]
+    if: ${{ always() && inputs.deploy_helm_chart && (needs.deploy.result == 'success' || needs.deploy.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        chart:
+          - aeos-controller
+          - aeos-apiserver
+          - aeos-completions
+          - aeos-api
+          - aeos-dashboard
+          - aeos-mcp
+          - aeos-broker
+          - localhost-gateway
+          - aeos-tenant
+          - argo-workflows
+    steps:
+      - name: Validate version tag exists
+        run: |
+          if [ "${{ needs.resolve_version.outputs.has_version }}" != "true" ]; then
+            echo "Error: Version tag is required for Helm chart deployment but does not exist"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+      
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: '3.14.0'
+          
+      - name: Download ${{ matrix.chart }} Helm chart from release
+        run: |
+          VERSION="${{ needs.resolve_version.outputs.version }}"
+          CLEAN_VERSION="${{ needs.resolve_version.outputs.clean_version }}"
+          
+          gh release download "$VERSION" --pattern "${{ matrix.chart }}-${CLEAN_VERSION}.tgz"
+          
+          ls -la ${{ matrix.chart }}-${CLEAN_VERSION}.tgz
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Deploy ${{ matrix.chart }} to Container Registry
+        run: |
+          CLEAN_VERSION="${{ needs.resolve_version.outputs.clean_version }}"
+          REGISTRY="${{ vars.DOCKER_REGISTRY || format('ghcr.io/{0}/{1}', github.repository_owner, github.event.repository.name) }}"
+          
+          helm registry login $REGISTRY -u "${{ secrets.DOCKER_REGISTRY_USERNAME || github.actor }}" --password-stdin <<< "${{ secrets.DOCKER_REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}"
+          helm push ${{ matrix.chart }}-${CLEAN_VERSION}.tgz oci://${REGISTRY}/charts
+
+  deploy-to-pages:
+    needs: [resolve_version]
+    if: ${{ inputs.deploy_to_pages }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          
+      - name: Build Docs
+        run: |
+          cd docs
+          npm ci
+          npm run build
+        env:
+          # Set basePath for GitHub Pages deployment using configurable variable
+          NEXT_PUBLIC_BASE_PATH: ${{ vars.DOCS_SITE_BASE_PATH || '' }}
+          
+      - name: Upload Site Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/out
+          
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+  deploy-to-npm:
+    needs: [resolve_version, deploy]
+    if: ${{ always() && inputs.deploy_to_npm && (needs.deploy.result == 'success' || needs.deploy.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      
+      - name: Download aeos-cli artifact from release
+        run: |
+          VERSION="${{ needs.resolve_version.outputs.version }}"
+          gh release download "$VERSION" -p "aeos-cli.tgz"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org/
+
+      - name: Publish to npm
+        run: |
+          npm publish aeos-cli.tgz --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  deploy-to-pypi:
+    needs: [resolve_version, deploy]
+    if: ${{ always() && inputs.deploy_to_pypi && (needs.deploy.result == 'success' || needs.deploy.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      
+      - name: Download AEOS SDK wheel from release
+        run: |
+          VERSION="${{ needs.resolve_version.outputs.version }}"
+          gh release download "$VERSION" -p "aeos_sdk-*.whl" -D dist/
+        env:
+          GH_TOKEN: ${{ github.token }}
+      
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          password: ${{ secrets.TEST_PYPI_API_TOKEN }}
+          attestations: false  # Will enable when organization Trusted Publishing is configured
+      
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false  # Will enable when organization Trusted Publishing is configured
+
+  verify-aeos-installation:
+    needs: [resolve_version, deploy-to-npm, deploy-helm-charts]
+    if: ${{ always() && inputs.deploy_to_npm && needs.deploy-to-npm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/setup-k3s
+        with:
+          metrics-enabled: false
+          traefik-enabled: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install published aeos-cli from npm
+        run: |
+          VERSION="${{ needs.resolve_version.outputs.version }}"
+          echo "Installing aeos-cli@${VERSION} from npm registry..."
+          npm install -g @pankajpatel-123/aeos@${VERSION}
+          aeos --version
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install test dependencies
+        run: |
+          pip install -r tests/pytest/ui-tests/requirements.txt
+
+      - name: Run complete AEOS workflow installation test
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests/pytest
+        run: |
+          cd tests/pytest
+          pytest test_complete_aeos_workflow.py -v --tb=short
+
+      - name: Upload verification test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: aeos-installation-verification-logs-${{ github.sha }}
+          path: tests/pytest/*.log
+          retention-days: 7

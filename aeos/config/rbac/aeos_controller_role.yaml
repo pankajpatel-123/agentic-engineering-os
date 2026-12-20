@@ -1,0 +1,117 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: aeos-controller-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - impersonate
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers
+  - a2atasks
+  - executionengines
+  - mcpservers
+  - memories
+  - models
+  - queries
+  - teams
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers/finalizers
+  - a2atasks/finalizers
+  - agents/finalizers
+  - executionengines/finalizers
+  - mcpservers/finalizers
+  - memories/finalizers
+  - models/finalizers
+  - queries/finalizers
+  - teams/finalizers
+  - tools/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - a2aservers/status
+  - a2atasks/status
+  - agents/status
+  - executionengines/status
+  - mcpservers/status
+  - memories/status
+  - models/status
+  - queries/status
+  - teams/status
+  - tools/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - aeosconfigs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - agents
+  - tools
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+  - update

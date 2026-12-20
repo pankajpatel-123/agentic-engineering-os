@@ -1,0 +1,4 @@
+rbac:
+  allowAllSecrets: false
+  secretNames: []
+otelDiscovery: false

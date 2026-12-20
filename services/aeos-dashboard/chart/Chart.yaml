@@ -1,0 +1,13 @@
+apiVersion: v2
+name: aeos-dashboard
+description: AEOS Dashboard web interface for managing agents, models, and queries
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  category: Dashboard
+  licenses: Apache-2.0
+  aeos.pankajpatel-123.github.io/service: aeos-dashboard
+  aeos.pankajpatel-123.github.io/resources: service
+  description: Web dashboard for AEOS platform management
+  usage: Provides web interface for managing agents, models, queries, and teams

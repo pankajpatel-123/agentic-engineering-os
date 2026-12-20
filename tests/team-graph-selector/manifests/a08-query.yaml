@@ -1,0 +1,10 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-graph-selector-team
+spec:
+  input: Research renewable energy trends, analyze the findings, and create a summary report
+  target:
+    type: team
+    name: graph-selector-team
+

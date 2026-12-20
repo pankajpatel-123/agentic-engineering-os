@@ -1,0 +1,17 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: research-analysis-team
+  labels:
+    category: research
+    workflow: sequential
+spec:
+  description: Sequential team for comprehensive research, analysis, and content creation workflow
+  members:
+    - name: researcher
+      type: agent
+    - name: analyst
+      type: agent
+    - name: creator
+      type: agent
+  strategy: sequential

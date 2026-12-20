@@ -1,0 +1,58 @@
+{{- if .Values.rbac.enable }}
+{{- range .Values.controllerManager.watchNamespaces }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    {{- include "chart.labels" $ | nindent 4 }}
+  name: aeos-controller-workload-binding
+  namespace: {{ . | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: aeos-controller-role
+subjects:
+- kind: ServiceAccount
+  name: {{ $.Values.controllerManager.serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: aeos-controller-cluster-role
+rules:
+{{- if .Values.rbac.impersonation.enabled }}
+- apiGroups:
+  - authorization.k8s.io
+  resources:
+  - subjectaccessreviews
+  verbs:
+  - create
+{{- end }}
+- apiGroups:
+  - aeos.pankajpatel-123.github.io
+  resources:
+  - aeosconfigs
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: aeos-controller-cluster-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: aeos-controller-cluster-role
+subjects:
+- kind: ServiceAccount
+  name: {{ $.Values.controllerManager.serviceAccountName }}
+  namespace: {{ $.Release.Namespace }}
+{{- end }}

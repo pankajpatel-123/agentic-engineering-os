@@ -1,0 +1,4 @@
+app:
+  env:
+    - name: NEXT_PUBLIC_AEOS_DASHBOARD_URL
+      value: "https://dashboard-demo.dev.agents-at-scale.com"

@@ -1,0 +1,6 @@
+dependencies:
+- name: nginx-gateway-fabric
+  repository: oci://ghcr.io/nginx/charts
+  version: 2.0.2
+digest: sha256:6c8d73f4316dcd662a7181acabe3e2c738adc2adee1c5d994128b269e651323b
+generated: "2026-12-20T13:48:09.021584781Z"

@@ -1,0 +1,111 @@
+---
+title: AEOS API
+description: REST API service for managing AEOS resources with integrated A2A Gateway
+---
+
+# AEOS API
+
+REST API service for managing AEOS resources. Provides native AEOS endpoints, OpenAI-compatible endpoints, and includes the A2A Gateway for agent-to-agent communication.
+
+## Installation
+
+Install via `helm`:
+
+```bash
+helm install aeos-api \
+    ghcr.io/pankajpatel-123/agentic-engineering-os/charts/aeos-api \
+    --namespace default \
+    --create-namespace
+```
+
+For local development:
+
+```bash
+# From project root
+make aeos-api-dev
+
+# Or from service directory
+cd services/aeos-api
+devspace dev
+```
+
+## Configuration
+
+Key environment variables:
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `PORT` | Server port | 8000 |
+| `AUTH_MODE` | Authentication mode (`open`, `basic`, `sso`, `hybrid`) | `open` |
+| `CORS_ORIGINS` | Allowed CORS origins (comma-separated) | `http://localhost:3000` |
+| `AEOS_A2A_AGENT_CARD_PORT` | Port advertised in agent cards | Uses `PORT` (8000) |
+| `AEOS_A2A_AGENT_CARD_HOST` | Host advertised in agent cards | `localhost` |
+| `AEOS_A2A_AGENT_CARD_PROTOCOL` | Protocol advertised in agent cards | `http` |
+| `AEOS_A2A_AGENT_CARD_PATH` | Optional path prefix for agent card URLs | Empty (root path) |
+
+See the [Helm chart values](https://github.com/pankajpatel-123/agentic-engineering-os/tree/main/services/aeos-api/chart) for complete configuration options.
+
+## API Endpoints
+
+### Native AEOS APIs
+
+- **Agents**: `/v1/namespaces/{namespace}/agents`
+- **Teams**: `/v1/namespaces/{namespace}/teams`
+- **Queries**: `/v1/namespaces/{namespace}/queries`
+- **Models**: `/v1/namespaces/{namespace}/models`
+- **Secrets**: `/v1/namespaces/{namespace}/secrets`
+- **API Keys**: `/v1/api-keys`
+- **Resources**: `/v1/resources` - Raw access to an allowlist of Kubernetes resources
+
+See the [AEOS API Reference](/reference/aeos-apis) for complete API documentation, including the [generic Resources API](/reference/aeos-apis#generic-resources-api).
+
+### A2A Gateway
+
+The A2A Gateway exposes AEOS agents via the [A2A Protocol](https://github.com/a2a-integration/a2a-spec) for standardized agent-to-agent communication. All AEOS agents in Kubernetes are automatically discovered and exposed.
+
+**Endpoints:**
+- `GET /agents` - List all available agents
+- `GET /agent/{agent-name}/.well-known/agent-card.json` - Get agent card
+- `GET /agent/{agent-name}/*` - Dynamic A2A protocol routes
+
+**Example:**
+```bash
+# List agents
+curl http://localhost:8000/agents
+
+# Get agent card
+curl http://localhost:8000/agent/<agent-name>/.well-known/agent.json
+```
+
+### Service Proxy
+
+Proxy requests to other services deployed in your namespace. For example, the File Management features in AEOS proxy requests from the dashboard directly to the filesystem server. Proxy APIs use the authentication policies configured for the tenant.
+
+- `GET /v1/proxy/services` - List available services
+- `* /v1/proxy/services/{service_name}/{path}` - Proxy to a cluster service
+- `GET,POST,OPTIONS /v1/proxy/a2a/{a2a-server}` - Proxy to an a2a server
+- `GET,POST,OPTIONS /v1/proxy/a2a/{a2a-server}/{path}` - Proxy to interact with an a2a server
+- `GET,POST,OPTIONS /v1/proxy/mcp/{mcp-server}` - Proxy to an mcp server
+- `GET,POST,OPTIONS /v1/proxy/mcp/{mcp-server}/{path}` - Proxy to interact with a mcp server
+
+In order to connect with A2A Server or MCP Server you can use the following dev tools:
+- [A2A Inspector](https://github.com/a2aproject/a2a-inspector): for connecting to A2A via proxy (digit the full path at agent-card)
+- [MCP Inspector](https://github.com/modelcontextprotocol/inspector): for connecting to MCP via proxy (use Streamable HTTP and Direct connection)
+
+## Authentication
+
+AEOS API supports multiple authentication modes:
+
+- **`open`**: No authentication (development only)
+- **`basic`**: API key authentication only
+- **`sso`**: OIDC/JWT authentication only
+- **`hybrid`**: Both OIDC and API key authentication (recommended for production)
+
+See [Authentication Guide](/developer-guide/authentication) for complete configuration details.
+
+## Related Documentation
+
+- [AEOS APIs Reference](/reference/aeos-apis) - Complete API documentation
+- [AEOS API — Generic Resources API](/reference/aeos-apis#generic-resources-api) - Generic Kubernetes resource access
+- [Authentication Guide](/developer-guide/authentication) - Authentication configuration
+- [A2A Protocol Specification](https://github.com/a2a-integration/a2a-spec) - A2A protocol details

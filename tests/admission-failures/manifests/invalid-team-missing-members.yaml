@@ -1,0 +1,7 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: invalid-team-missing-members
+spec:
+  # Missing required 'members' field - should fail admission
+  strategy: sequential

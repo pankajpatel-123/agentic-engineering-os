@@ -1,0 +1,211 @@
+# AEOS Dashboard chart values
+
+# Global annotations added to all resources
+global:
+  annotations:
+    aeos.pankajpatel-123.github.io/service: aeos-dashboard
+
+# Application configuration
+app:
+  name: aeos-dashboard
+  image:
+    repository: ghcr.io/pankajpatel-123/agentic-engineering-os/aeos-dashboard
+    # tag defaults to .Chart.AppVersion if not specified
+    pullPolicy: IfNotPresent
+
+  # Well-known config variables, usually set as environment variables
+  config:
+    nodeEnv: "production"
+    port: "3000"
+    hostname: "0.0.0.0"
+    aeosApiService:
+      host: "aeos-api"
+      port: "80"
+      protocol: "http"
+    # URL prefix under which the dashboard is served. Set when hosting under
+    # a subpath (e.g. multi-tenant "/namespace1") so emitted asset URLs,
+    # client navigation, and API calls are prefixed correctly. Default ""
+    # serves at the domain root. Substituted at container startup; no rebuild
+    # required to change the value.
+    basePath: ""
+    # Base URL of the Argo Workflows UI that "Open in Argo" links point at.
+    # Read at runtime; no rebuild required. Leave empty to hide Argo links.
+    argoUrl: ""
+  
+  # Other environment variables
+  env:
+    # Authentication configuration.
+    # NOTE: When app.config.basePath is set, these URLs SHOULD include the
+    # basepath so OIDC callback redirects resolve under the tenant prefix.
+    # Example for basePath "/namespace1":
+    #   BASE_URL: "https://mydomain.com/namespace1"
+    #   AUTH_URL: "https://mydomain.com/namespace1/api/auth"
+    - name: BASE_URL
+      value: ""
+    - name: AUTH_URL
+      value: ""
+    - name: AUTH_SECRET
+      value: ""
+    - name: OIDC_ISSUER_URL
+      value: ""
+    - name: OIDC_CLIENT_ID
+      value: ""
+    - name: OIDC_CLIENT_SECRET
+      value: ""
+    - name: OIDC_PROVIDER_NAME
+      value: ""
+    - name: OIDC_PROVIDER_ID
+      value: ""
+    - name: OIDC_SCOPES
+      value: ""  # Space-separated OAuth scopes; defaults to "openid email profile". Add "offline_access" for refresh tokens (e.g. Dex).
+    - name: SESSION_MAX_AGE
+      value: ""
+    - name: AUTH_MODE
+      value: "open"
+
+  # Optional: Import entire secrets/configmaps as env vars
+  # envFrom:
+  #   - secretRef:
+  #       name: dashboard-secrets
+  #       optional: true
+  
+  # Resource configuration
+  # For production: Dashboard serves pre-built static files so memory can be low
+  # For in-cluster local development: Increase limits to at least 1.5GB for Next.js + Turbopack compilation
+  resources:
+    requests:
+      memory: "128Mi"
+      cpu: "100m"
+    limits:
+      memory: "512Mi"  # Production: pre-built files are memory efficient
+      cpu: "500m"
+
+  # L2 FIX: Pod security context for hardening
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+  # L2 FIX: Container security context for hardening
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+# Service account configuration
+serviceAccount:
+  create: true
+  name: aeos-dashboard-sa
+
+# Service configuration
+service:
+  name: aeos-dashboard
+  type: ClusterIP
+  port: 3000
+  targetPort: 3000
+
+# Ingress configuration (legacy routing method)
+# Disabled by default. Use this for traditional Kubernetes Ingress routing.
+# For newer deployments, consider using HTTPRoute (below) with Gateway API instead.
+#
+# Multi-tenant hosting: set app.config.basePath and configure this Ingress
+# with a path rule for that prefix. See values-multi-tenant.example.yaml.
+ingress:
+  enabled: false
+  className: ""  # e.g., "nginx", "traefik", "kong"
+  annotations:
+    # Security headers for clickjacking protection (M1) and general hardening (L3)
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Frame-Options: DENY";
+      more_set_headers "Content-Security-Policy: frame-ancestors 'none'";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-XSS-Protection: 1; mode=block";
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains";
+      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
+    # kubernetes.io/ingress.class: nginx
+    # kubernetes.io/tls-acme: "true"
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: dashboard.example.local
+      paths:
+        - path: /
+          pathType: ImplementationSpecific
+  tls: []
+  #  - secretName: dashboard-tls
+  #    hosts:
+  #      - dashboard.example.local
+
+# HTTPRoute configuration (Gateway API - modern routing method)
+# Disabled by default. This is the preferred routing method for Kubernetes 1.23+
+# with Gateway API CRDs installed. Example values below show localhost development setup.
+httpRoute:
+  enabled: false
+  annotations: {}
+    # Custom annotations can be added here
+  # Gateway references
+  parentRefs:
+    - name: localhost-gateway
+      namespace: aeos-system
+      # sectionName: http  # optional, for specific listener
+  # Hostnames this route matches
+  hostnames:
+    - "127.0.0.1.nip.io"
+    - "dashboard.default.127.0.0.1.nip.io"
+  # Routing rules (if not specified, defaults to routing all paths to the service)
+  # rules:
+  #   - matches:
+  #       - path:
+  #           type: PathPrefix
+  #           value: /
+  #     backendRefs:
+  #       - name: aeos-dashboard
+  #         port: 3000
+  # NGINX Gateway Fabric only. Attaches a SnippetsFilter to the default rule that
+  # raises the response buffers for this route. Under SSO the session JWT is
+  # chunked into several Set-Cookie headers, written twice per response (by the
+  # middleware and by the auth route), which overflow nginx's default
+  # proxy_buffer_size and turn /api/auth/session into a 502. Requires the
+  # gateway.nginx.org CRDs and snippetsFilters enabled on the gateway: the
+  # localhost-gateway install applies the CRDs and its chart sets the flag.
+  # Custom rules above must add the ExtensionRef filter themselves.
+  proxyBuffers:
+    enabled: false
+    bufferSize: 64k
+    buffers: 4 64k
+    busyBuffersSize: 128k
+
+# Seeded into the `marketplace-sources` ConfigMap. Set to [] to skip.
+# Optional `auth` block = authenticated fetch. The token is NEVER templated here:
+# it lives in a pre-existing Secret (External Secrets / sealed-secrets / SOPS / Vault);
+# only `scheme` + `secretRef` are seeded. `secretRef` must be `marketplace-source-<name>-auth`:
+# the chart refuses to render any other name, and aeos-api ignores it. Grant viewers `get` on that Secret to use it
+# (see samples/marketplace/authenticated-source-rbac.yaml).
+marketplaceSources: []
+  # - name: internal-mirror
+  #   url: https://internal.example.com/marketplace.json
+  #   displayName: "Internal Mirror"
+  #   namespace: team-a
+  #   auth:
+  #     scheme: bearer                                     # GitHub/GHES/artifact stores
+  #     secretRef: marketplace-source-internal-mirror-auth # pre-existing Secret, key `value`
+  # - name: azure-devops-mirror
+  #   url: https://dev.azure.com/org/_apis/git/repositories/repo/items?path=/marketplace.json
+  #   displayName: "Azure DevOps Mirror"
+  #   namespace: team-a
+  #   auth:
+  #     scheme: basic                                       # Azure DevOps PAT (empty user)
+  #     secretRef: marketplace-source-azure-devops-mirror-auth
+
+marketplaceSourcesSeed:
+  image: docker.io/alpine/k8s:1.35.5@sha256:d870622d004031c4e3ddad80d200692792509176db03c346a8526f4f45476e96
+
+# Edit access to the marketplace-sources ConfigMap + per-source credential
+# Secrets; a namespace-scoped Role bound per namespace (never a ClusterRole).
+marketplaceSourceEditorRole:
+  create: false
+  credentialSecrets: []

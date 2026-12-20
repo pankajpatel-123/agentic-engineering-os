@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aeos-apiserver
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: https
+      port: {{ .Values.apiserver.port }}
+      targetPort: {{ .Values.apiserver.port }}
+      protocol: TCP
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "aeos-apiserver.selectorLabels" . | nindent 4 }}

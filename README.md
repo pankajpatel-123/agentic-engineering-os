@@ -1,62 +1,31 @@
-# Agentic Engineering OS
+# Agentic Engineering OS (AEOS)
 
-A personal engineering dashboard that turns a product idea into a reviewed, tested Git repository. It also answers questions about an existing codebase using selected excerpts from a pinned commit.
+AEOS coordinates requirements, architecture, implementation and QA with approval gates for product decisions. This checkout contains the Kubernetes runtime and the [personal engineering console](tools/codex-personal/README.md).
 
-Built with **Node.js, Python, Kubernetes, Ark, Codex and Playwright**. This is a single-user prototype for a private development environment.
+## Repository layout
 
-## Try the workflow
+- [Personal console](tools/codex-personal/README.md) covers project analysis, approval workflows, coding, QA and delivery.
+- [Controller](aeos/), [services](services/) and [SDK](lib/aeos-sdk/) provide the runtime.
+- [CLI](tools/aeos-cli/) and [samples](samples/) support local development.
 
-Try this product idea in the Greenfield form.
+The console is a single-user prototype. Keep it on loopback and use a dedicated development cluster. Run its commands from `tools/codex-personal`, including `Start-AEOS-Codex.cmd` on Windows. The inherited [GitHub automation](.github/inactive/) stays inactive pending review of permissions, secrets and publication targets.
 
-> Build a reading-time estimator. Show the estimate as I type, handle empty input and explain how you round partial minutes.
+## Quickstart
 
-The Product Manager asks about reading speed, rounding and other unresolved decisions. Your answers become requirements with stable IDs. An independent reviewer checks the PRD before you approve a specific version. The same pattern applies to the architecture.
+Use a dedicated development cluster. Follow the [runtime setup](docs/content/quickstart.mdx) and [console setup](tools/codex-personal/SETUP.md).
 
-```mermaid
-flowchart TD
-  A[Idea and business answers] --> B[PRD and independent review]
-  B --> C{Approve PRD?}
-  C -->|Changes| B
-  C -->|Yes| D[Architecture and review]
-  D --> E{Approve design?}
-  E -->|Changes| D
-  E -->|Yes| F[Plan and assign tasks]
-  F --> G[Implement and review code]
-  G --> H[Install dependencies and run QA]
-  H -->|Findings| G
-  H -->|Pass| I[New local Git repository]
-  I -->|Publish approval| J[GitHub branch and draft PR]
-  J -->|Deployment approval| K[Private web preview on K3s]
-```
+Use the locally built CLI and SDK. The controller owns resources under `aeos.pankajpatel-123.github.io`. Build images locally before installing the charts. Registry paths describe build targets. This checkout does not publish them.
 
-The planner maps requirements to ordered tasks. Developers work sequentially. QA writes regression tests, then Kubernetes runs them. Web projects also run Chromium scenarios at 1366 px and 390 px. Two automatic repair attempts are available before the workflow asks for guidance.
+## Isolated runtime check
 
-## Explore the implementation
+Run the following in Linux with Go, Make, Python 3, kubectl and Kubernetes 1.37 envtest binaries. Set KUBEBUILDER_ASSETS to the directory containing kube-apiserver and etcd.
 
-| Area | Entry points |
-| --- | --- |
-| Agent dispatch and Codex sessions | [Dashboard](dashboard.mjs), [relay](relay.py), [executor](codex.mjs) |
-| Existing project analysis | [Git inspection](projects.mjs), [source ranking](sources.mjs), [routing](routing.mjs) |
-| Human decisions and recovery | [Product state machine](products.mjs), [review journal](reviews.mjs) |
-| Implementation and testing | [Task orchestration](delivery.mjs), [QA jobs](qa-runner.mjs), [browser checks](browser-check.cjs) |
-| Publication and private deployment | [Local Git](publish.mjs), [release gates](release.mjs), [GitHub](github.mjs), [K3s](deploy.mjs) |
+    cd aeos
+    make build
+    go run ./test/runtime
 
-## Run the tests
+The check creates a temporary control plane, starts the controller and sends a query through the personal relay. A local test client supplies a deterministic answer. The test uses a private kubeconfig and needs no account or existing cluster.
 
-Use Node.js 22.18 or newer and Git. The local tests use fixtures, temporary repositories and simulated provider responses. They need no credentials or cluster.
+## Attribution
 
-```sh
-npm ci --ignore-scripts
-npm test
-```
-
-For the full checks, install GNU Make, Bash, Python and Ruff, then run `make lint` and `make test`. The [setup guide](SETUP.md) covers installation, account management, review, deployment and removal.
-
-## Runtime and boundaries
-
-A Windows dashboard talks to an existing [Ark](https://github.com/mckinsey/agents-at-scale-ark) cluster over SSH. A Python relay delivers Ark queries to the local Codex client. The dashboard saves workflow snapshots locally and checks the selected account before each model turn.
-
-- Keep the dashboard on loopback. It has no multi-user authentication. Local history is plaintext.
-- Review any source excerpts before sending them to Codex. Avoid confidential code and secrets.
-- Generated projects support up to 24 tasks, 400 files and 384,000 serialized bytes. Web previews serve the assets exercised by browser QA. Server applications and databases require separate deployment.
-- The public repository contains the dashboard, executor, manifests and tests. Install the upstream Ark runtime separately. See the [upstream license](upstream/LICENSE) and [copyright notice](upstream/NOTICE).
+This distribution adapts the [upstream runtime](https://github.com/mckinsey/agents-at-scale-ark). See [LICENSE](LICENSE) and [NOTICE](NOTICE).

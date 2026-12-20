@@ -1,0 +1,5 @@
+rbac:
+  watchSecrets: false
+  allowSecretWrites: false
+  impersonation:
+    enabled: false

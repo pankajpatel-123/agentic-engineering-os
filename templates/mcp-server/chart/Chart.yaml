@@ -1,0 +1,15 @@
+apiVersion: v2
+name: {{ .Values.mcpServerName }}
+description: {{ .Values.chartDescription }}
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - mcp
+  - {{ .Values.mcpServerName }}
+  - proxy
+  - agent
+home: {{ .Values.chartHome }}
+sources: {{ .Values.chartSources }}
+maintainers:
+  - name: {{ .Values.chartMaintainer }}

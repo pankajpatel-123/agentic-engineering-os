@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: echo-test-query
+spec:
+  input: Hello from A2A echo agent!
+  target:
+    type: agent
+    name: echo-agent

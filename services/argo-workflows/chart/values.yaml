@@ -1,0 +1,222 @@
+restrictedRoles: true
+allowAgentCARead: false
+legacyServiceAccountToken: false
+
+# Argo Workflows configuration. This is config for the actual Argo workflows
+# chart from Argo itself, which is a dependency of our own chart.
+argo-workflows:
+  # We ship a pinned, immutable Argo release tag, so IfNotPresent is the
+  # correct policy: the digest never changes, and cached (or prefetched)
+  # images start without a per-pod registry round-trip - which matters
+  # because the executor image runs in every workflow pod. Set this to
+  # Always only if you point the images at a mutable tag (e.g. latest).
+  images:
+    pullPolicy: IfNotPresent
+
+  # Single namespace mode. Suitable for development and does not require
+  # cluster roles.
+  singleNamespace: true
+  crds:
+    upgradeJob:
+      image:
+        tag: "v4.1.5@sha256:93534a0d0ba3ebd2965af08733852659130a3146a65a9746cbbf72250a92c9c9"
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+  # Controller configuration
+  controller:
+    rbac:
+      create: false
+    image:
+      tag: "v4.1.5@sha256:328307c9436f40883b2e9ada14ca4082f062159818a1ca9a4e88577d5dbba257"
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      fsGroup: 10001
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      readOnlyRootFilesystem: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      seccompProfile:
+        type: RuntimeDefault
+    # Enable executor plugins for Aeos integration
+    extraEnv:
+      - name: ARGO_EXECUTOR_PLUGINS
+        value: "true"
+
+    resources:
+      requests:
+        memory: "256Mi"
+        cpu: "100m"
+      limits:
+        memory: "512Mi"
+        cpu: "500m"
+
+    # Workflow defaults - applied to all workflows
+    workflowDefaults:
+      spec:
+        serviceAccountName: argo-workflow
+
+  # Server configuration
+  server:
+    rbac:
+      create: false
+    image:
+      tag: "v4.1.5@sha256:e0824b55297b8d7a92351a634ff399d01349e41dc16007abdea0cc00dba7dce8"
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      fsGroup: 10001
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      readOnlyRootFilesystem: true
+      runAsUser: 10001
+      runAsGroup: 10001
+      seccompProfile:
+        type: RuntimeDefault
+    authModes:
+      - client
+
+    resources:
+      requests:
+        memory: "128Mi"
+        cpu: "50m"
+      limits:
+        memory: "256Mi"
+        cpu: "200m"
+
+  # For workflows, create a service account with RBAC - we'll give this service
+  # account permissions to aeos resources.
+  workflow:
+    serviceAccount:
+      create: true
+      name: argo-workflow
+    rbac:
+      create: true
+
+  # Executor resources - these are the pods that execute steps.
+  executor:
+    image:
+      tag: "v4.1.5-nonroot@sha256:3375847216412aa56198dbfe24bb4f5c4d19b95b02b0bd982bf862541b249a56"
+      nonroot: false
+    resources:
+      requests:
+        memory: "128Mi"
+        cpu: "50m"
+      limits:
+        memory: "256Mi"
+        cpu: "200m"
+
+exporter:
+  enabled: false
+  image:
+    repository: ghcr.io/pankajpatel-123/agentic-engineering-os/argo-workflows-exporter
+    tag: ""
+    pullPolicy: IfNotPresent
+  namespaces: []
+  aeosApiUrl: ""
+  aeosApiKeySecret: ""
+  otelSecretName: otel-environment-variables
+  tracesEndpoint: ""
+  pollIntervalSeconds: 15
+  lookbackSeconds: 3600
+  logLines: 50
+  resources:
+    requests:
+      memory: "64Mi"
+      cpu: "10m"
+    limits:
+      memory: "256Mi"
+      cpu: "200m"
+
+# Additional role bindings. For development, we are generally installing argo
+# into an existing tenant namespace (such as 'default'). So we can bind the
+# argo workflow to the tenant service account.
+roleBindings:
+  - name: argo-workflow-aeos-access
+    subjects:
+      - kind: ServiceAccount
+        name: argo-workflow
+    roleRef:
+      name: aeos-tenant-role
+
+# Optionally deploy the 'aeos-tenant' chart. If you are deploying argo workflows
+# to a new namespace and essentially creating a new tenant, then enabling this
+# option will ensure we have the appropriate rbac. Otherwise, the previous
+# 'roleBindings' config is sufficient.
+aeos-tenant:
+  enabled: false
+  # This subchart provisions RBAC for a workflow-orchestration namespace, not
+  # a full conversational Aeos tenant, so it should not require (or wait on) a
+  # broker Service the way `aeos install aeos-tenant` does.
+  #
+  # bumping the pin.
+  memory:
+    requireBroker: false
+  serviceAccount:
+    # No need to create this service account - the argo chart creates it.
+    create: false
+    name: argo-workflow
+  rbac:
+    # The argo workflow account needs tenant permissions (ie. CRUD for core
+    # aeos resources).
+    create: true
+    additionalSubjects:
+      - kind: ServiceAccount
+        name: argo-workflow
+
+# Optionally deploy Minio tenant for artifact storage. When enabled, Argo
+# Workflows will be configured to use Minio as the default artifact repository.
+# Note: This requires the Minio Operator to be installed in the cluster.
+minio:
+  enabled: false
+  tenant:
+    certificate:
+      requestAutoCert: false
+    configSecret:
+      name: myminio-env-configuration
+      accessKey: ""
+      secretKey: ""
+    env:
+      - name: CONSOLE_SECURE_TLS_REDIRECT
+        value: "off"
+    buckets:
+      - name: argo-artifacts
+
+# HTTPRoute configuration for external access via Gateway API
+httpRoute:
+  argo:
+    enabled: false
+    parentRefs:
+      - name: localhost-gateway
+        namespace: aeos-system
+    hostnames:
+      - "argo.default.127.0.0.1.nip.io"
+
+  minio:
+    enabled: false
+    parentRefs:
+      - name: localhost-gateway
+        namespace: aeos-system
+    hostnames:
+      - "minio.default.127.0.0.1.nip.io"

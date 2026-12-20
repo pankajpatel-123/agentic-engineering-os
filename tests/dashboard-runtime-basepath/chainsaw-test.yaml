@@ -1,0 +1,142 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: dashboard-runtime-basepath
+  labels:
+    requires-images: "true"
+spec:
+  description: |
+    Verifies the aeos-dashboard image's entrypoint substitutes the build-time
+    base-path sentinel with the operator-supplied AEOS_DASHBOARD_BASE_PATH at
+    container startup, producing a dashboard that serves correctly under a
+    non-empty URL prefix.
+  steps:
+  - name: install-prefixed-dashboard
+    try:
+    - script:
+        content: |
+          helm upgrade --install aeos-dashboard-prefixed ../../services/aeos-dashboard/chart \
+            --namespace $NAMESPACE \
+            --set app.name=aeos-dashboard-prefixed \
+            --set service.name=aeos-dashboard-prefixed \
+            --set serviceAccount.name=aeos-dashboard-prefixed-sa \
+            --set app.config.basePath=/tenant-a \
+            ${AEOS_DASHBOARD_IMAGE:+--set app.image.repository=${AEOS_DASHBOARD_IMAGE}} \
+            ${AEOS_DASHBOARD_IMAGE_TAG:+--set app.image.tag=${AEOS_DASHBOARD_IMAGE_TAG}} \
+            --wait --timeout=240s
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+        timeout: 300s
+    catch:
+    - script:
+        content: |
+          echo "=== Pods ==="
+          kubectl -n $NAMESPACE get pods -o wide
+          echo "=== Events ==="
+          kubectl -n $NAMESPACE get events --sort-by='.lastTimestamp'
+          echo "=== Describe aeos-dashboard-prefixed pod ==="
+          kubectl -n $NAMESPACE describe pod -l app=aeos-dashboard-prefixed
+          echo "=== Logs aeos-dashboard-prefixed ==="
+          kubectl -n $NAMESPACE logs -l app=aeos-dashboard-prefixed --tail=200 --all-containers || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+
+  - name: deploy-probe-pod
+    try:
+    - apply:
+        file: manifests/a00-probe.yaml
+    - wait:
+        apiVersion: v1
+        kind: Pod
+        name: dashboard-probe
+        timeout: 1m
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+
+  - name: probe-prefixed-dashboard
+    try:
+    - script:
+        content: |
+          set -eu
+          # /tenant-a serves the dashboard
+          STATUS=$(kubectl exec -n $NAMESPACE dashboard-probe -- \
+            curl -s -o /dev/null -w '%{http_code}' \
+            http://aeos-dashboard-prefixed:3000/tenant-a)
+          echo "GET /tenant-a -> $STATUS"
+          [ "$STATUS" = "200" ]
+
+          # / returns 404 (nothing at root when basepath is set)
+          STATUS=$(kubectl exec -n $NAMESPACE dashboard-probe -- \
+            curl -s -o /dev/null -w '%{http_code}' \
+            http://aeos-dashboard-prefixed:3000/)
+          echo "GET / -> $STATUS"
+          [ "$STATUS" = "404" ]
+
+          # HTML at /tenant-a includes Aeos Dashboard title
+          BODY=$(kubectl exec -n $NAMESPACE dashboard-probe -- \
+            curl -sS http://aeos-dashboard-prefixed:3000/tenant-a)
+          echo "$BODY" | grep -q '<title>Aeos Dashboard</title>'
+
+          # Every /_next/ asset must be prefixed with /tenant-a and must resolve.
+          # Only src/href attributes are scanned; the inlined RSC payload splits
+          # URLs across self.__next_f.push() boundaries at arbitrary offsets.
+          ASSETS=$(printf '%s' "$BODY" \
+            | grep -oE '(src|href)="[^"]*/_next/[^"]*"' \
+            | sed 's/^[a-z]*="//; s/"$//' \
+            | sort -u)
+          if [ -z "$ASSETS" ]; then
+            echo "FAIL: no /_next/ asset references found in HTML"
+            exit 1
+          fi
+          echo "found $(printf '%s\n' "$ASSETS" | wc -l | tr -d ' ') distinct /_next/ asset(s)"
+
+          UNPREFIXED=0
+          for URL in $ASSETS; do
+            case "$URL" in
+              /tenant-a/_next/*) ;;
+              *)
+                echo "FAIL: asset not prefixed with /tenant-a: $URL"
+                UNPREFIXED=1
+                ;;
+            esac
+          done
+          [ "$UNPREFIXED" = "0" ]
+
+          printf '%s\n' "$ASSETS" | kubectl exec -i -n $NAMESPACE dashboard-probe -- sh -c '
+            RC=0
+            while IFS= read -r URL; do
+              [ -n "$URL" ] || continue
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://aeos-dashboard-prefixed:3000$URL")
+              if [ "$CODE" != "200" ]; then
+                echo "FAIL: $URL -> $CODE"
+                RC=1
+              fi
+            done
+            exit $RC
+          '
+
+          # No sentinel residue
+          if echo "$BODY" | grep -q '__aeos_base_path__'; then
+            echo "FAIL: sentinel '__aeos_base_path__' still present in HTML"
+            exit 1
+          fi
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+        timeout: 60s
+    catch:
+    - events: {}
+    - podLogs:
+        name: aeos-dashboard-prefixed
+
+    cleanup:
+    - script:
+        content: |
+          helm uninstall aeos-dashboard-prefixed --namespace $NAMESPACE --wait --timeout=180s || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)

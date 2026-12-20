@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kyc-demo
+  labels:
+    aeos.pankajpatel-123.github.io/landing-page: "true"
+  annotations:
+    aeos.pankajpatel-123.github.io/landing-page-name: "KYC Demo"
+    aeos.pankajpatel-123.github.io/landing-page-description: "Know Your Customer agent for identity verification and compliance automation"

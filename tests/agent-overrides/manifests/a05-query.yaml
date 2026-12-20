@@ -1,0 +1,9 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: overrides-test-query
+spec:
+  input: What is 2+2? Answer briefly.
+  target:
+    type: agent
+    name: overrides-test-agent

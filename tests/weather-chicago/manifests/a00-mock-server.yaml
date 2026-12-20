@@ -1,0 +1,201 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: ($namespace)
+  name: mock-responses
+data:
+  geocoding-response.json: |
+    {
+      "results": [
+        {
+          "id": 4887398,
+          "name": "Chicago",
+          "latitude": 41.85003,
+          "longitude": -87.65005,
+          "country": "United States",
+          "admin1": "Illinois"
+        }
+      ]
+    }
+  
+  weather-response.json: |
+    {
+      "properties": {
+        "periods": [
+          {
+            "number": 1,
+            "name": "Today",
+            "temperature": 72,
+            "temperatureUnit": "F",
+            "windSpeed": "10 mph",
+            "windDirection": "W",
+            "shortForecast": "Partly Cloudy",
+            "detailedForecast": "Partly cloudy with a high near 72°F. West wind around 10 mph."
+          },
+          {
+            "number": 2,
+            "name": "Tonight",
+            "temperature": 58,
+            "temperatureUnit": "F",
+            "windSpeed": "5 mph",
+            "windDirection": "SW",
+            "shortForecast": "Mostly Clear",
+            "detailedForecast": "Mostly clear with a low around 58°F. Southwest wind around 5 mph."
+          }
+        ]
+      }
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: ($namespace)
+  name: mock-weather-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mock-weather-api
+  template:
+    metadata:
+      labels:
+        app: mock-weather-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: mock-server
+        image: docker.io/mockserver/mockserver:5.15.0@sha256:0f9ef78c94894ac3e70135d156193b25e23872575d58e2228344964273b4af6b
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {cpu: 500m, memory: 512Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        ports:
+        - containerPort: 1080
+        env:
+        - name: MOCKSERVER_LOG_LEVEL
+          value: INFO
+        - name: MOCKSERVER_INITIALIZATION_JSON_PATH
+          value: /config/expectations.json
+        volumeMounts:
+        - name: scratch
+          mountPath: /tmp
+        - name: config
+          mountPath: /config
+        - name: responses
+          mountPath: /responses
+      volumes:
+      - name: scratch
+        emptyDir: {}
+      - name: config
+        configMap:
+          name: mock-server-config
+      - name: responses
+        configMap:
+          name: mock-responses
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: ($namespace)
+  name: mock-weather-api
+spec:
+  selector:
+    app: mock-weather-api
+  ports:
+  - port: 80
+    targetPort: 1080
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: ($namespace)
+  name: mock-server-config
+data:
+  expectations.json: |
+    [
+      {
+        "httpRequest": {
+          "method": "GET",
+          "path": "/v1/search",
+          "queryStringParameters": {
+            "name": ["Chicago.*"],
+            "count": ["1"]
+          }
+        },
+        "httpResponse": {
+          "statusCode": 200,
+          "headers": {
+            "Content-Type": ["application/json"]
+          },
+          "body": {
+            "type": "JSON",
+            "json": {
+              "results": [
+                {
+                  "id": 4887398,
+                  "name": "Chicago",
+                  "latitude": 41.85003,
+                  "longitude": -87.65005,
+                  "country": "United States",
+                  "admin1": "Illinois"
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "httpRequest": {
+          "method": "GET",
+          "path": "/gridpoints/LOT/.*"
+        },
+        "httpResponse": {
+          "statusCode": 200,
+          "headers": {
+            "Content-Type": ["application/json"]
+          },
+          "body": {
+            "type": "JSON",
+            "json": {
+              "properties": {
+                "periods": [
+                  {
+                    "number": 1,
+                    "name": "Today",
+                    "temperature": 72,
+                    "temperatureUnit": "F",
+                    "windSpeed": "10 mph",
+                    "windDirection": "W",
+                    "shortForecast": "Partly Cloudy",
+                    "detailedForecast": "Partly cloudy with a high near 72°F. West wind around 10 mph."
+                  },
+                  {
+                    "number": 2,
+                    "name": "Tonight",
+                    "temperature": 58,
+                    "temperatureUnit": "F",
+                    "windSpeed": "5 mph",
+                    "windDirection": "SW",
+                    "shortForecast": "Mostly Clear",
+                    "detailedForecast": "Mostly clear with a low around 58°F. Southwest wind around 5 mph."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ]

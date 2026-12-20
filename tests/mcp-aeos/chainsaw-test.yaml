@@ -1,0 +1,103 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: aeos-mcp-integration
+  labels:
+    requires-images: "true"
+spec:
+  steps:
+  - name: deploy-aeos-mcp-server
+    try:
+    - script:
+        content: |
+          helm upgrade --install aeos-mcp ../../services/aeos-mcp/chart \
+            --namespace $NAMESPACE \
+            --set serviceAccount.name=aeos-mcp-sa-$NAMESPACE \
+            ${AEOS_MCP_IMAGE:+--set app.image.repository=${AEOS_MCP_IMAGE}} \
+            ${AEOS_MCP_IMAGE_TAG:+--set app.image.tag=${AEOS_MCP_IMAGE_TAG}} \
+            --wait --timeout=360s
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+        timeout: 420s
+    catch:
+    - script:
+        content: |
+          echo "=== Pods ==="
+          kubectl -n $NAMESPACE get pods -o wide
+          echo "=== Events ==="
+          kubectl -n $NAMESPACE get events --sort-by='.lastTimestamp'
+          echo "=== Describe aeos-mcp pod ==="
+          kubectl -n $NAMESPACE describe pod -l app=aeos-mcp
+          echo "=== Logs aeos-mcp ==="
+          kubectl -n $NAMESPACE logs -l app=aeos-mcp --tail=200 --all-containers || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)
+
+  - name: wait-for-mcpserver-ready
+    try:
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: MCPServer
+          metadata:
+            name: aeos-mcp
+    - wait:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: MCPServer
+        name: aeos-mcp
+        timeout: 2m
+        for:
+          condition:
+            name: Available
+            value: 'True'
+
+  - name: validate-tool-discovery
+    try:
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: MCPServer
+          metadata:
+            name: aeos-mcp
+          status:
+            (contains(conditions[?type == 'Discovering'].reason || `[]`, 'DiscoveryComplete')): true
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Tool
+          metadata:
+            name: aeos-mcp-list-agents
+            ownerReferences:
+            - apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+              kind: MCPServer
+              name: aeos-mcp
+          status:
+            state: Ready
+    - assert:
+        resource:
+          apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+          kind: Tool
+          metadata:
+            name: aeos-mcp-query-agent
+            ownerReferences:
+            - apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+              kind: MCPServer
+              name: aeos-mcp
+          status:
+            state: Ready
+    catch:
+    - events: {}
+    - describe:
+        apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+        kind: MCPServer
+        name: aeos-mcp
+
+    cleanup:
+    - script:
+        content: |
+          helm uninstall aeos-mcp --namespace $NAMESPACE --wait --timeout=180s || true
+        env:
+        - name: NAMESPACE
+          value: ($namespace)

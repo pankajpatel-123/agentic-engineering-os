@@ -1,0 +1,154 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aeos-apiserver
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aeos-apiserver.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "aeos-apiserver.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aeos-apiserver.labels" . | nindent 8 }}
+    spec:
+      {{- $ssl := .Values.postgresql }}
+      {{- if or (and $ssl.sslClientCertKey (not $ssl.sslClientKeyKey)) (and $ssl.sslClientKeyKey (not $ssl.sslClientCertKey)) }}
+      {{- fail "postgresql.sslClientCertKey and postgresql.sslClientKeyKey must be set together for mutual TLS" }}
+      {{- end }}
+      {{- if and .Values.policy.cel.required (not .Values.policy.cel.enabled) }}
+      {{- fail "policy.cel.required=true conflicts with policy.cel.enabled=false: enforcement cannot be both mandatory and switched off — the apiserver would refuse to start" }}
+      {{- end }}
+      {{- if and .Values.policy.thirdPartyWebhooks.required (not .Values.policy.thirdPartyWebhooks.enabled) }}
+      {{- fail "policy.thirdPartyWebhooks.required=true conflicts with policy.thirdPartyWebhooks.enabled=false: enforcement cannot be both mandatory and switched off — the apiserver would refuse to start" }}
+      {{- end }}
+      serviceAccountName: {{ .Values.serviceAccountName }}
+      {{- if (.Values.topologySpread).enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.topologySpread.maxSkew }}
+          topologyKey: {{ .Values.topologySpread.topologyKey }}
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          nodeTaintsPolicy: {{ .Values.topologySpread.nodeTaintsPolicy }}
+          labelSelector:
+            matchLabels:
+              {{- include "aeos-apiserver.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+        {{- if .Values.postgresql.sslSecretName }}
+        fsGroup: {{ .Values.containerSecurityContext.runAsGroup | default .Values.postgresql.sslFsGroup }}
+        {{- end }}
+      containers:
+        - name: manager
+          image: {{ include "aeos-apiserver.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --role=apiserver
+            - --metrics-bind-address={{ ternary (printf ":%d" (int .Values.metrics.port)) "0" .Values.metrics.enabled }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-secure={{ .Values.metrics.secure }}
+            {{- end }}
+            - --health-probe-bind-address=:8081
+          env:
+            - name: ENABLE_WEBHOOKS
+              value: "false"
+            - name: AEOS_STORAGE_BACKEND
+              value: postgresql
+            - name: AEOS_APISERVER_PORT
+              value: {{ .Values.apiserver.port | quote }}
+            {{- include "aeos-apiserver.postgresEnv" . | nindent 12 }}
+            - name: AEOS_POSTGRES_MAX_OPEN_CONNS
+              value: {{ .Values.postgresql.maxOpenConns | int | quote }}
+            {{- if .Values.certManager.enabled }}
+            - name: AEOS_APISERVER_TLS_CERT_FILE
+              value: /etc/aeos/apiserver-tls/tls.crt
+            - name: AEOS_APISERVER_TLS_KEY_FILE
+              value: /etc/aeos/apiserver-tls/tls.key
+            {{- end }}
+            {{- if .Values.audit.enabled }}
+            - name: AEOS_APISERVER_AUDIT_ENABLED
+              value: "true"
+            - name: AEOS_APISERVER_AUDIT_LOG_PATH
+              value: "-"
+            # Mandatory when audit is enabled; the apiserver refuses to start without it.
+            - name: AEOS_APISERVER_AUDIT_POLICY_FILE
+              value: /etc/aeos/audit/policy.yaml
+            {{- else }}
+            - name: AEOS_APISERVER_AUDIT_ENABLED
+              value: "false"
+            {{- end }}
+            - name: AEOS_APISERVER_POLICY_CEL_ENABLED
+              value: {{ .Values.policy.cel.enabled | quote }}
+            - name: AEOS_APISERVER_POLICY_CEL_REQUIRED
+              value: {{ .Values.policy.cel.required | quote }}
+            - name: AEOS_APISERVER_POLICY_THIRD_PARTY_WEBHOOKS_ENABLED
+              value: {{ .Values.policy.thirdPartyWebhooks.enabled | quote }}
+            - name: AEOS_APISERVER_POLICY_THIRD_PARTY_WEBHOOKS_REQUIRED
+              value: {{ .Values.policy.thirdPartyWebhooks.required | quote }}
+            - name: AEOS_APISERVER_WATCH_CACHE_ENABLED
+              value: {{ .Values.watchCache.enabled | quote }}
+            {{- range $key, $value := .Values.extraEnv }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- if or .Values.certManager.enabled .Values.postgresql.sslSecretName .Values.audit.enabled }}
+          volumeMounts:
+            {{- if .Values.certManager.enabled }}
+            - name: apiserver-tls
+              mountPath: /etc/aeos/apiserver-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.postgresql.sslSecretName }}
+            - name: postgres-tls
+              mountPath: /etc/aeos/postgres-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.audit.enabled }}
+            - name: audit-policy
+              mountPath: /etc/aeos/audit
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: https
+              containerPort: {{ .Values.apiserver.port }}
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+      {{- if or .Values.certManager.enabled .Values.postgresql.sslSecretName .Values.audit.enabled }}
+      volumes:
+        {{- if .Values.certManager.enabled }}
+        - name: apiserver-tls
+          secret:
+            secretName: aeos-apiserver-tls
+        {{- end }}
+        {{- if .Values.postgresql.sslSecretName }}
+        - name: postgres-tls
+          secret:
+            secretName: {{ .Values.postgresql.sslSecretName }}
+            defaultMode: 0640
+        {{- end }}
+        {{- if .Values.audit.enabled }}
+        - name: audit-policy
+          configMap:
+            name: aeos-apiserver-audit-policy
+        {{- end }}
+      {{- end }}

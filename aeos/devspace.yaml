@@ -1,0 +1,246 @@
+# DevSpace configuration for aeos service
+version: v2beta1
+name: aeos
+
+vars:
+  STORAGE_BACKEND:
+    source: env
+    default: "etcd"
+
+images:
+  aeos-controller:
+    image: aeos-controller
+    dockerfile: ./Dockerfile
+    context: .
+  aeos-controller-migrate:
+    image: aeos-controller-migrate
+    dockerfile: ./Dockerfile.migrate
+    context: .
+    buildKit: {}
+  aeos-completions:
+    image: aeos-completions
+    dockerfile: ./Dockerfile.completions
+    context: .
+
+pipelines:
+  deploy: |-
+    build_images --all
+    if [ "${STORAGE_BACKEND}" == "postgresql" ]; then
+      create_deployments aeos-storage-dev
+      for crd in $(kubectl get crd -o name 2>/dev/null | grep aeos.pankajpatel-123.github.io); do
+        kubectl delete "$crd" --wait=false 2>/dev/null || true
+        kubectl patch "$crd" -p '{"metadata":{"finalizers":[]}}' --type=merge 2>/dev/null || true
+      done
+      for svc in v1alpha1.aeos.pankajpatel-123.github.io v1prealpha1.aeos.pankajpatel-123.github.io; do
+        if kubectl get apiservice "$svc" --no-headers 2>/dev/null; then
+          kubectl label apiservice "$svc" app.kubernetes.io/managed-by=Helm --overwrite 2>/dev/null || true
+          kubectl annotate apiservice "$svc" meta.helm.sh/release-name=aeos-apiserver meta.helm.sh/release-namespace=aeos-system --overwrite 2>/dev/null || true
+        fi
+      done
+      create_deployments aeos-apiserver
+    fi
+    create_deployments aeos-controller
+    create_deployments aeos-completions
+  dev: |-
+    if [ "${STORAGE_BACKEND}" == "postgresql" ]; then
+      create_deployments aeos-storage-dev
+      for crd in $(kubectl get crd -o name 2>/dev/null | grep aeos.pankajpatel-123.github.io); do
+        kubectl delete "$crd" --wait=false 2>/dev/null || true
+        kubectl patch "$crd" -p '{"metadata":{"finalizers":[]}}' --type=merge 2>/dev/null || true
+      done
+      for svc in v1alpha1.aeos.pankajpatel-123.github.io v1prealpha1.aeos.pankajpatel-123.github.io; do
+        if kubectl get apiservice "$svc" --no-headers 2>/dev/null; then
+          kubectl label apiservice "$svc" app.kubernetes.io/managed-by=Helm --overwrite 2>/dev/null || true
+          kubectl annotate apiservice "$svc" meta.helm.sh/release-name=aeos-apiserver meta.helm.sh/release-namespace=aeos-system --overwrite 2>/dev/null || true
+        fi
+      done
+      create_deployments aeos-apiserver
+    fi
+    create_deployments aeos-controller
+    create_deployments aeos-completions
+    # Pre-create the Go cache PVCs before DevSpace starts dev mode. DevSpace names
+    # its own PVCs after the dev container (e.g. aeos-controller-devspace) and deletes
+    # them on `devspace purge`. By applying these beforehand they are not tracked by
+    # DevSpace and therefore survive purge, preserving the Go module and build caches.
+    kubectl apply -f hack/dev-pvcs.yaml
+    start_dev --all
+
+deployments:
+  aeos-controller:
+    namespace: aeos-system
+    helm:
+      chart:
+        path: ./dist/chart
+      values:
+        controllerManager:
+          container:
+            image:
+              repository: ${runtime.images.aeos-controller.image}
+              tag: ${runtime.images.aeos-controller.tag}
+            args:
+              - "--leader-elect"
+              - "--metrics-bind-address=:8443"
+              - "--health-probe-bind-address=:8081"
+              - "--completions-addr=http://aeos-completions.aeos-system"
+            resources:
+              limits:
+                memory: "4096Mi"
+                cpu: "2000m"
+              requests:
+                memory: "512Mi"
+                cpu: "200m"
+          securityContext:
+            runAsNonRoot: false
+        webhook:
+          enable: true
+        completions:
+          enabled: false
+        telemetry:
+          tenantRouting:
+            otelDiscovery: true
+  aeos-completions:
+    namespace: aeos-system
+    helm:
+      chart:
+        path: ./executors/completions/chart
+      releaseName: aeos-completions
+      values:
+        image:
+          repository: ${runtime.images.aeos-completions.image}
+          tag: ${runtime.images.aeos-completions.tag}
+        resources:
+          limits:
+            memory: "4096Mi"
+            cpu: "2000m"
+          requests:
+            memory: "512Mi"
+            cpu: "200m"
+        securityContext:
+          runAsNonRoot: false
+  aeos-apiserver:
+    namespace: aeos-system
+    helm:
+      chart:
+        path: ./dist/chart-apiserver
+      values:
+        image:
+          repository: ${runtime.images.aeos-controller.image}
+          tag: ${runtime.images.aeos-controller.tag}
+        migrate:
+          image:
+            repository: ${runtime.images.aeos-controller-migrate.image}
+            tag: ${runtime.images.aeos-controller-migrate.tag}
+        postgresql:
+          host: aeos-storage-dev
+          user: postgres
+          passwordSecretName: aeos-storage-dev-password
+          sslMode: disable
+
+dev:
+  aeos-controller:
+    # On the split branch, aeos-apiserver uses the same image as aeos-controller, so a
+    # bare imageSelector caught both pods and replaced both with the dev container.
+    # Match the controller's unique label instead.
+    labelSelector:
+      control-plane: aeos-controller
+    devImage: golang:1.26.9-bookworm
+    command:
+      - "sh"
+      - "-c"
+      - |
+        cd /app
+        mkdir -p /go-cache/mod /go-cache/build
+        mkdir -p internal/apiserver/crds && cp config/crd/bases/*.yaml internal/apiserver/crds/
+        # Redirect module and build caches to /go-cache, which is on a PVC (see
+        # persistPaths below). This avoids re-downloading modules and recompiling
+        # everything from scratch on every container restart.
+        GOMODCACHE=/go-cache/mod GOCACHE=/go-cache/build GOTOOLCHAIN=auto go run cmd/main.go --role=controller --leader-elect=false --completions-addr=http://aeos-completions.aeos-system
+    namespace: aeos-system
+    logs:
+      lastLines: 50
+    # Mount a PVC at /go-cache that persists across container restarts.
+    # skipPopulate=true means DevSpace does not overwrite the PVC contents when
+    # the container starts, so cached modules and build artifacts survive restarts.
+    persistPaths:
+      - path: /go-cache
+        skipPopulate: true
+    sync:
+      - path: .:/app
+        startContainer: true
+        disableDownload: true
+        uploadExcludeFile: .dockerignore
+        onUpload:
+          restartContainer: true
+    ssh:
+      enabled: true
+  aeos-completions:
+    imageSelector: aeos-completions
+    devImage: golang:1.26.9-bookworm
+    command:
+      - "sh"
+      - "-c"
+      # Redirect module and build caches to the persisted PVC (see persistPaths below).
+      - "cd /app && mkdir -p /go-cache/mod /go-cache/build && GOMODCACHE=/go-cache/mod GOCACHE=/go-cache/build GOTOOLCHAIN=auto go run cmd/completions/main.go --addr=:9090"
+    namespace: aeos-system
+    logs:
+      lastLines: 50
+    # Mount a PVC at /go-cache that persists across container restarts.
+    # skipPopulate=true means DevSpace does not overwrite the PVC contents when
+    # the container starts, so cached modules and build artifacts survive restarts.
+    persistPaths:
+      - path: /go-cache
+        skipPopulate: true
+    sync:
+      - path: .:/app
+        startContainer: true
+        disableDownload: true
+        uploadExcludeFile: .dockerignore
+        onUpload:
+          restartContainer: true
+    ssh:
+      enabled: true
+
+profiles:
+  - name: storage-postgresql
+    activation:
+      - vars:
+          STORAGE_BACKEND: "postgresql"
+    patches:
+      - op: add
+        path: deployments.aeos-storage-dev
+        value:
+          namespace: aeos-system
+          helm:
+            chart:
+              path: ../charts/aeos-storage-dev
+            releaseName: aeos-storage-dev
+      - op: add
+        path: deployments.aeos-controller.helm.values.storage
+        value:
+          backend: postgresql
+          postgresql:
+            host: aeos-storage-dev
+            port: 5432
+            database: aeos
+            user: postgres
+            passwordSecretName: aeos-storage-dev-password
+      - op: replace
+        path: dev.aeos-controller.command
+        value:
+          - "sh"
+          - "-c"
+          - |
+            cd /app
+            mkdir -p /go-cache/mod /go-cache/build
+            mkdir -p internal/apiserver/crds && cp config/crd/bases/*.yaml internal/apiserver/crds/
+            # Redirect caches to the persisted PVC (see dev.aeos-controller.persistPaths).
+            GOMODCACHE=/go-cache/mod GOCACHE=/go-cache/build GOTOOLCHAIN=auto \
+            AEOS_STORAGE_BACKEND=postgresql \
+            AEOS_POSTGRES_HOST=aeos-storage-dev.aeos-system.svc.cluster.local \
+            AEOS_POSTGRES_PORT=5432 \
+            AEOS_POSTGRES_DATABASE=aeos \
+            AEOS_POSTGRES_USER=postgres \
+            AEOS_POSTGRES_PASSWORD=aeosdev123 \
+            AEOS_POSTGRES_SSL_MODE=disable \
+            AEOS_APISERVER_PORT=6443 \
+            go run cmd/main.go --role=controller --leader-elect=false --completions-addr=http://aeos-completions.aeos-system

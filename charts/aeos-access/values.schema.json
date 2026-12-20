@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "properties": {
+    "deployer": {
+      "type": "boolean"
+    },
+    "controllerSecretAccess": {
+      "enum": [
+        "none",
+        "read",
+        "write"
+      ]
+    },
+    "marketplaceReaders": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}

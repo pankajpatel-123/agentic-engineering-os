@@ -1,0 +1,19 @@
+{
+  "services/aeos-dashboard/chart": {
+    "options": [
+      "marketplaceSources[0].name=demo",
+      "marketplaceSources[0].url=https://example.org/catalog.json"
+    ],
+    "images": [
+      "docker.io/alpine/k8s:1.35.5@sha256:d870622d004031c4e3ddad80d200692792509176db03c346a8526f4f45476e96"
+    ]
+  },
+  "services/aeos-broker/chart": {
+    "options": [
+      "restartController.enabled=true"
+    ],
+    "images": [
+      "docker.io/alpine/k8s:1.28.3@sha256:80cc5c2761e25873a2f15899354cc0fd0b7b3485499be01ece6573834b0b5b15"
+    ]
+  }
+}

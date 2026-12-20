@@ -1,0 +1,214 @@
+---
+title: Complete Example - Customer Support Workflow
+description: A step-by-step worked example of building a customer support agent
+---
+
+# Complete Worked Example: Customer Support Workflow
+
+Build a customer support agent from scratch, query it, and combine it with a triage agent into a team. Every YAML block here is validated against the AEOS CRD schemas in CI.
+
+## Prerequisites
+
+- AEOS installed (see the [Quickstart](/quickstart))
+- `kubectl` pointing at the cluster
+- A model named `default` — `aeos models create default` if missing
+- `jq` for the pretty-print steps
+
+```bash
+kubectl get pods -n aeos-system
+kubectl get models
+```
+
+## Step 1: Working Directory
+
+```bash
+mkdir -p customer-support-bot/{agents,queries,teams}
+cd customer-support-bot
+```
+
+## Step 2: Support Agent
+
+```bash
+cat > agents/support-agent.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: support-agent
+spec:
+  description: Handles customer support inquiries
+  modelRef:
+    name: default
+  prompt: |
+    You are a helpful customer support agent for a SaaS platform.
+    Answer politely, professionally, and concisely.
+
+    Common topics:
+    - Password resets
+    - Account access
+    - Billing questions
+    - Feature inquiries
+EOF
+```
+
+## Step 3: Deploy
+
+```bash
+kubectl apply -f agents/support-agent.yaml
+kubectl get agent support-agent
+```
+
+Expect `support-agent   ready`.
+
+## Step 4: Test Query
+
+```bash
+cat > queries/test-password-reset.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-password-reset
+spec:
+  input: "How do I reset my password?"
+  target:
+    type: agent
+    name: support-agent
+EOF
+
+kubectl apply -f queries/test-password-reset.yaml
+```
+
+## Step 5: Watch It Run
+
+```bash
+kubectl get query test-password-reset -w
+```
+
+Phase progression (lowercase per the CRD): `pending` → `running` → `done`. `Ctrl+C` to stop.
+
+## Step 6: View the Response
+
+```bash
+kubectl get query test-password-reset \
+  -o jsonpath='{.status.response.content}'
+```
+
+Example:
+
+```
+To reset your password:
+
+1. Go to the login page
+2. Click "Forgot Password"
+3. Enter your registered email
+4. Open the reset link from the email
+5. Set a new password
+
+No email after 5 minutes? Check your spam folder.
+```
+
+## Step 7: Full Details
+
+```bash
+kubectl describe query test-password-reset
+```
+
+Shows phase, the response, token usage, and start/end times.
+
+## Step 8: Dashboard
+
+```bash
+aeos dashboard
+```
+
+Opens the dashboard in your browser. Navigate to **Queries**, open `test-password-reset`, and inspect input, response, timeline, tokens, and model.
+
+## Step 9: Another Scenario
+
+```bash
+cat > queries/test-billing.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: test-billing
+spec:
+  input: "How can I upgrade my subscription plan?"
+  target:
+    type: agent
+    name: support-agent
+EOF
+
+kubectl apply -f queries/test-billing.yaml
+kubectl get query test-billing \
+  -o jsonpath='{.status.response.content}'
+```
+
+## Step 10: Triage Agent
+
+A second agent that classifies the request before support answers.
+
+```bash
+cat > agents/triage-agent.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: triage-agent
+spec:
+  description: Categorizes and routes customer inquiries
+  modelRef:
+    name: default
+  prompt: |
+    Categorize the inquiry into one of:
+    - technical: Password resets, login issues, bugs
+    - billing: Subscription, payment, invoices
+    - sales: Upgrades, new features, pricing
+
+    Respond with just the category name.
+EOF
+
+kubectl apply -f agents/triage-agent.yaml
+```
+
+## Step 11: Team
+
+Triage first, then support — sequential strategy.
+
+```bash
+cat > teams/support-team.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Team
+metadata:
+  name: support-team
+spec:
+  description: Triage then answer
+  strategy: sequential
+  members:
+    - type: agent
+      name: triage-agent
+    - type: agent
+      name: support-agent
+EOF
+
+kubectl apply -f teams/support-team.yaml
+
+cat > queries/team-test.yaml <<'EOF'
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Query
+metadata:
+  name: team-test
+spec:
+  input: "I want to upgrade my plan and my payment failed"
+  target:
+    type: team
+    name: support-team
+EOF
+
+kubectl apply -f queries/team-test.yaml
+kubectl get query team-test -o jsonpath='{.status.response}' | jq
+```
+
+## Next Steps
+
+- [Agents](/user-guide/agents) — deeper agent configuration
+- [Teams](/user-guide/teams) — graph, selector, round-robin strategies
+- [Tools](/user-guide/tools) — give agents external capabilities
+- [Tips on Building Agentic Use Cases](/user-guide/tips-on-building-agentic-use-cases)

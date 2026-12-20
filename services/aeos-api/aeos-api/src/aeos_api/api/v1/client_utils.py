@@ -1,0 +1,41 @@
+"""Utilities for creating Kubernetes API clients with impersonation support."""
+from typing import Optional
+from contextlib import asynccontextmanager
+from kubernetes_asyncio.client import ApiClient
+from aeos_sdk.k8s import apply_impersonation_headers, create_api_client
+from aeos_sdk.impersonation import ImpersonationConfig
+
+from .dynamic_client import RaisingDynamicClient
+
+USER_AGENT = "AeosAPI"
+
+
+@asynccontextmanager
+async def get_impersonating_api_client(impersonation: Optional[ImpersonationConfig] = None):
+    """
+    Create an async ApiClient with optional impersonation headers.
+
+    Args:
+        impersonation: Optional impersonation config for K8s user identity
+
+    Yields:
+        ApiClient instance with impersonation headers configured
+
+    Example:
+        async with get_impersonating_api_client(impersonation) as api:
+            custom_api = CustomObjectsApi(api)
+            # ... use custom_api
+
+    Note: the ``Impersonate-Group`` list set by ``apply_impersonation_headers``
+    becomes one header per group through the rest-client patch in
+    ``aeos_sdk.impersonation_patch`` so Kubernetes RBAC sees each group.
+    """
+    async with create_api_client() as api:
+        api.user_agent = USER_AGENT
+        apply_impersonation_headers(api, impersonation)
+        yield api
+
+
+async def create_dynamic_client(api: ApiClient) -> RaisingDynamicClient:
+    """Create a discovery-ready dynamic client that raises ApiException on error responses."""
+    return await RaisingDynamicClient(api)

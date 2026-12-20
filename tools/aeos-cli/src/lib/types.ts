@@ -1,0 +1,193 @@
+export interface AeosConfig {
+  defaultModel?: string;
+  defaultAgent?: string;
+  defaultNamespace?: string;
+  apiBaseUrl?: string;
+  kubeconfig?: string;
+  currentContext?: string;
+  kubeNamespace?: string;
+}
+
+export interface KubernetesConfig {
+  kubeconfig: string;
+  currentContext?: string;
+  namespace?: string;
+  inCluster: boolean;
+}
+
+export type DeploymentStatus =
+  | 'available' // All replicas ready and available
+  | 'progressing' // Deployment is rolling out
+  | 'replicafailure' // Failed to create replicas
+  | 'failed' // Deployment failed
+  | 'not found' // Deployment doesn't exist
+  | 'unknown'; // Unable to determine status
+
+export type ServiceStatus = {
+  name: string;
+  status:
+    | 'healthy'
+    | 'warning'
+    | 'unhealthy'
+    | 'not installed'
+    | 'not ready'
+    | 'no access';
+  deploymentStatus?: DeploymentStatus;
+  url?: string;
+  version?: string;
+  revision?: string;
+  details?: string;
+  isDev?: boolean;
+  namespace?: string;
+};
+
+export interface DependencyStatus {
+  name: string;
+  installed: boolean;
+  version?: string;
+  details?: string;
+}
+
+export interface ModelStatus {
+  exists: boolean;
+  available?: boolean;
+  provider?: string;
+  details?: string;
+}
+
+export interface StatusData {
+  services: ServiceStatus[];
+  dependencies: DependencyStatus[];
+  aeosReady?: boolean;
+  defaultModelExists?: boolean;
+  defaultModel?: ModelStatus;
+}
+
+export interface CommandVersionConfig {
+  command: string;
+  versionArgs: string;
+  versionExtract: (_output: string) => string;
+}
+
+// Minimal Kubernetes types - only fields we actually use
+export interface K8sMetadata {
+  name: string;
+  namespace?: string;
+  creationTimestamp?: string;
+}
+
+export interface K8sCondition {
+  type: string;
+  status: string;
+  message?: string;
+}
+
+export interface K8sListResource<T> {
+  items: T[];
+}
+
+// Helm types - only fields we use
+export interface HelmRelease {
+  name: string;
+  app_version?: string;
+  revision?: string;
+}
+
+// Deployment K8s types - only fields we use
+export interface K8sDeployment {
+  metadata: K8sMetadata;
+  spec?: {
+    replicas?: number;
+  };
+  status?: {
+    readyReplicas?: number;
+    availableReplicas?: number;
+    conditions?: K8sCondition[];
+  };
+}
+
+// AEOS Model types - only fields we use
+export interface Model {
+  metadata: K8sMetadata;
+  status?: ModelStatus;
+}
+
+// AEOS Agent types - only fields we use
+export interface Agent {
+  metadata: K8sMetadata;
+}
+
+// AEOS Team types - only fields we use
+export interface Team {
+  metadata: K8sMetadata;
+}
+
+// AEOS Query types - only fields we use
+export interface QueryTarget {
+  type: string;
+  name: string;
+}
+
+// Template parameter passed on a Query (spec.parameters)
+export interface QueryParameter {
+  name: string;
+  value?: string;
+}
+
+export interface QueryResponse {
+  content?: string;
+  a2a?: {
+    contextId?: string;
+  };
+}
+
+export interface QueryStatus {
+  phase?:
+    | 'initializing'
+    | 'running'
+    | 'done'
+    | 'error'
+    | 'cancelled'
+    | 'canceled';
+  conditions?: K8sCondition[];
+  response?: QueryResponse;
+  message?: string;
+  error?: string;
+  tokenUsage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  a2a?: {
+    contextId?: string;
+    taskId?: string;
+  };
+}
+
+export interface Query {
+  apiVersion: string;
+  kind: 'Query';
+  metadata: K8sMetadata;
+  spec?: {
+    input: string;
+    target: QueryTarget;
+    sessionId?: string;
+    conversationId?: string;
+    timeout?: string;
+    parameters?: QueryParameter[];
+  };
+  status?: QueryStatus;
+}
+
+// AEOS Tool types - only fields we use
+export interface Tool {
+  metadata: K8sMetadata;
+}
+
+// Configuration types - only fields we use
+export interface ClusterInfo {
+  context?: string;
+  cluster?: string;
+  user?: string;
+  namespace?: string;
+}

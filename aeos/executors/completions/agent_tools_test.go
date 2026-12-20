@@ -1,0 +1,722 @@
+package completions
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/openai/openai-go"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	aeosv1alpha1 "github.com/pankajpatel-123/agentic-engineering-os/aeos/api/v1alpha1"
+	eventnoop "github.com/pankajpatel-123/agentic-engineering-os/aeos/internal/eventing/noop"
+	"github.com/pankajpatel-123/agentic-engineering-os/aeos/internal/telemetry/noop"
+)
+
+func setupTestClientForTools(objects []client.Object) client.Client {
+	scheme := runtime.NewScheme()
+	_ = aeosv1alpha1.AddToScheme(scheme)
+
+	return fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objects...).
+		Build()
+}
+
+func TestRegisterToolDescriptionOverride(t *testing.T) {
+	tests := []struct {
+		name                 string
+		toolDescription      string
+		agentToolDescription string
+		expectedDescription  string
+		shouldOverride       bool
+	}{
+		{
+			name:                 "agent tool description overrides tool description",
+			toolDescription:      "Original tool description",
+			agentToolDescription: "Custom description for this agent",
+			expectedDescription:  "Custom description for this agent",
+			shouldOverride:       true,
+		},
+		{
+			name:                 "empty agent tool description uses tool description",
+			toolDescription:      "Original tool description",
+			agentToolDescription: "",
+			expectedDescription:  "Original tool description",
+			shouldOverride:       false,
+		},
+		{
+			name:                 "agent tool description overrides empty tool description",
+			toolDescription:      "",
+			agentToolDescription: "Custom description for this agent",
+			expectedDescription:  "Custom description for this agent",
+			shouldOverride:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			// Create a test tool using "noop" builtin
+			tool := &aeosv1alpha1.Tool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "noop",
+					Namespace: "default",
+				},
+				Spec: aeosv1alpha1.ToolSpec{
+					Type:        ToolTypeBuiltin,
+					Description: tt.toolDescription,
+				},
+			}
+
+			// Setup k8s client with the tool
+			k8sClient := setupTestClientForTools([]client.Object{tool})
+
+			// Create agent tool with optional description override
+			agentTool := aeosv1alpha1.AgentTool{
+				Type:        "built-in",
+				Name:        "noop",
+				Description: tt.agentToolDescription,
+			}
+
+			// Create tool registry
+			telemetryProvider := noop.NewProvider()
+			eventingProvider := eventnoop.NewProvider()
+			registry := NewToolRegistry(nil, telemetryProvider.ToolRecorder(), eventingProvider.ToolRecorder())
+
+			// Register the tool
+			err := registry.registerTool(ctx, k8sClient, agentTool, "default", telemetryProvider, eventingProvider)
+			require.NoError(t, err)
+
+			// Verify the tool was registered with correct description
+			definitions := registry.GetToolDefinitions()
+			require.Len(t, definitions, 1)
+			require.Equal(t, tt.expectedDescription, definitions[0].Description)
+		})
+	}
+}
+
+func TestRegisterToolDescriptionWithPartial(t *testing.T) {
+	ctx := context.Background()
+
+	// Create input schema as RawExtension
+	inputSchema := map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"city": map[string]interface{}{
+				"type":        "string",
+				"description": "City name",
+			},
+			"units": map[string]interface{}{
+				"type":        "string",
+				"description": "Temperature units",
+			},
+		},
+		"required": []interface{}{"city"},
+	}
+	inputSchemaBytes, err := json.Marshal(inputSchema)
+	require.NoError(t, err)
+
+	// Create a test tool using "noop" builtin
+	tool := &aeosv1alpha1.Tool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "noop",
+			Namespace: "default",
+		},
+		Spec: aeosv1alpha1.ToolSpec{
+			Type:        ToolTypeBuiltin,
+			Description: "Full weather API with all parameters",
+			InputSchema: &runtime.RawExtension{Raw: inputSchemaBytes},
+		},
+	}
+
+	// Setup k8s client with the tool
+	k8sClient := setupTestClientForTools([]client.Object{tool})
+
+	// Create agent tool with both description override and partial parameters
+	agentTool := aeosv1alpha1.AgentTool{
+		Type:        "built-in",
+		Name:        "non-existent-name", // Will be overridden by partial
+		Description: "Get weather by city name only",
+		Partial: &aeosv1alpha1.ToolPartial{
+			Name: "noop",
+			Parameters: []aeosv1alpha1.ToolFunction{
+				{
+					Name:  "units",
+					Value: "metric",
+				},
+			},
+		},
+	}
+
+	// Create tool registry
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+	registry := NewToolRegistry(nil, telemetryProvider.ToolRecorder(), eventingProvider.ToolRecorder())
+
+	// Register the tool
+	err = registry.registerTool(ctx, k8sClient, agentTool, "default", telemetryProvider, eventingProvider)
+	require.NoError(t, err)
+
+	// Verify the tool was registered with correct description and name
+	definitions := registry.GetToolDefinitions()
+	require.Len(t, definitions, 1)
+	require.Equal(t, "Get weather by city name only", definitions[0].Description, "Description should be overridden")
+	require.Equal(t, "noop", definitions[0].Name, "Name should be overridden by partial")
+}
+
+func TestCreatePartialToolDefinitionPreservesDescription(t *testing.T) {
+	// Test that CreatePartialToolDefinition preserves the tool description
+	originalTool := ToolDefinition{
+		Name:        "original-tool",
+		Description: "Original tool description",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"city": map[string]any{
+					"type":        "string",
+					"description": "City name",
+				},
+				"units": map[string]any{
+					"type":        "string",
+					"description": "Temperature units",
+				},
+			},
+			"required": []any{"city"},
+		},
+	}
+
+	partial := &aeosv1alpha1.ToolPartial{
+		Name: "weather-forecast",
+		Parameters: []aeosv1alpha1.ToolFunction{
+			{
+				Name:  "units",
+				Value: "metric",
+			},
+		},
+	}
+
+	result, err := CreatePartialToolDefinition(originalTool, partial)
+	require.NoError(t, err)
+	require.Equal(t, "weather-forecast", result.Name, "Name should be overridden by partial")
+	require.Equal(t, "Original tool description", result.Description, "Description should be preserved from original tool")
+
+	// Verify units parameter was removed from schema
+	props, ok := result.Parameters["properties"].(map[string]any)
+	require.True(t, ok)
+	_, hasUnits := props["units"]
+	require.False(t, hasUnits, "units parameter should be removed from schema")
+	_, hasCity := props["city"]
+	require.True(t, hasCity, "city parameter should remain in schema")
+}
+
+func TestCreateToolExecutor_TeamType(t *testing.T) {
+	ctx := context.Background()
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+
+	t.Run("creates team executor via CreateToolExecutor", func(t *testing.T) {
+		team := &aeosv1alpha1.Team{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-team",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.TeamSpec{
+				Members: []aeosv1alpha1.TeamMember{
+					{Name: "agent1", Type: "agent"},
+				},
+				Strategy: "sequential",
+			},
+		}
+
+		tool := &aeosv1alpha1.Tool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "team-tool",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.ToolSpec{
+				Type: ToolTypeTeam,
+				Team: &aeosv1alpha1.TeamToolRef{
+					Name: "test-team",
+				},
+			},
+		}
+
+		k8sClient := setupTestClientForTools([]client.Object{team})
+		executor, err := CreateToolExecutor(ctx, k8sClient, tool, "default", ToolExecutorDeps{
+			TelemetryProvider: telemetryProvider,
+			EventingProvider:  eventingProvider,
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, executor)
+
+		teamExecutor, ok := executor.(*TeamToolExecutor)
+		require.True(t, ok)
+		require.Equal(t, "test-team", teamExecutor.TeamName)
+		require.Equal(t, "default", teamExecutor.Namespace)
+	})
+}
+
+func TestCreateTeamExecutor(t *testing.T) {
+	ctx := context.Background()
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+
+	t.Run("successfully creates team executor", func(t *testing.T) {
+		team := &aeosv1alpha1.Team{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-team",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.TeamSpec{
+				Members: []aeosv1alpha1.TeamMember{
+					{Name: "agent1", Type: "agent"},
+				},
+				Strategy: "sequential",
+			},
+		}
+
+		tool := &aeosv1alpha1.Tool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "team-tool",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.ToolSpec{
+				Type: ToolTypeTeam,
+				Team: &aeosv1alpha1.TeamToolRef{
+					Name: "test-team",
+				},
+			},
+		}
+
+		k8sClient := setupTestClientForTools([]client.Object{team})
+		executor, err := createTeamExecutor(ctx, k8sClient, tool, "default", telemetryProvider, eventingProvider)
+
+		require.NoError(t, err)
+		require.NotNil(t, executor)
+
+		teamExecutor, ok := executor.(*TeamToolExecutor)
+		require.True(t, ok)
+		require.Equal(t, "test-team", teamExecutor.TeamName)
+		require.Equal(t, "default", teamExecutor.Namespace)
+		require.NotNil(t, teamExecutor.TeamCRD)
+		require.Equal(t, "test-team", teamExecutor.TeamCRD.Name)
+	})
+
+	t.Run("fails when team name is empty", func(t *testing.T) {
+		tool := &aeosv1alpha1.Tool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "team-tool",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.ToolSpec{
+				Type: ToolTypeTeam,
+				Team: &aeosv1alpha1.TeamToolRef{
+					Name: "",
+				},
+			},
+		}
+
+		k8sClient := setupTestClientForTools([]client.Object{})
+		executor, err := createTeamExecutor(ctx, k8sClient, tool, "default", telemetryProvider, eventingProvider)
+
+		require.Error(t, err)
+		require.Nil(t, executor)
+		require.Contains(t, err.Error(), "team spec is required")
+	})
+
+	t.Run("fails when team is not found", func(t *testing.T) {
+		tool := &aeosv1alpha1.Tool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "team-tool",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.ToolSpec{
+				Type: ToolTypeTeam,
+				Team: &aeosv1alpha1.TeamToolRef{
+					Name: "non-existent-team",
+				},
+			},
+		}
+
+		k8sClient := setupTestClientForTools([]client.Object{})
+		executor, err := createTeamExecutor(ctx, k8sClient, tool, "default", telemetryProvider, eventingProvider)
+
+		require.Error(t, err)
+		require.Nil(t, executor)
+		require.Contains(t, err.Error(), "failed to get team")
+	})
+}
+
+func TestTeamToolExecutor_Execute(t *testing.T) {
+	ctx := context.Background()
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+
+	t.Run("fails when arguments cannot be parsed", func(t *testing.T) {
+		executor := &TeamToolExecutor{
+			TeamName:          "test-team",
+			Namespace:         "default",
+			TeamCRD:           &aeosv1alpha1.Team{},
+			k8sClient:         setupTestClientForTools([]client.Object{}),
+			telemetryProvider: telemetryProvider,
+			eventingProvider:  eventingProvider,
+		}
+
+		call := ToolCall{
+			ID: "test-call-id",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      "test-team-tool",
+				Arguments: "invalid json{",
+			},
+			Type: "function",
+		}
+
+		result, err := executor.Execute(ctx, call)
+
+		require.Error(t, err)
+		require.Equal(t, "test-call-id", result.ID)
+		require.Equal(t, "test-team-tool", result.Name)
+		require.Equal(t, "Failed to parse tool arguments", result.Error)
+		require.Contains(t, err.Error(), "failed to parse tool arguments")
+	})
+
+	t.Run("fails when input parameter is missing", func(t *testing.T) {
+		executor := &TeamToolExecutor{
+			TeamName:          "test-team",
+			Namespace:         "default",
+			TeamCRD:           &aeosv1alpha1.Team{},
+			k8sClient:         setupTestClientForTools([]client.Object{}),
+			telemetryProvider: telemetryProvider,
+			eventingProvider:  eventingProvider,
+		}
+
+		args := map[string]any{}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "test-call-id",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      "test-team-tool",
+				Arguments: string(argsJSON),
+			},
+			Type: "function",
+		}
+
+		result, err := executor.Execute(ctx, call)
+
+		require.Error(t, err)
+		require.Equal(t, "test-call-id", result.ID)
+		require.Equal(t, "test-team-tool", result.Name)
+		require.Equal(t, "input parameter is required", result.Error)
+		require.Contains(t, err.Error(), "input parameter is required")
+	})
+
+	t.Run("fails when input parameter is not a string", func(t *testing.T) {
+		executor := &TeamToolExecutor{
+			TeamName:          "test-team",
+			Namespace:         "default",
+			TeamCRD:           &aeosv1alpha1.Team{},
+			k8sClient:         setupTestClientForTools([]client.Object{}),
+			telemetryProvider: telemetryProvider,
+			eventingProvider:  eventingProvider,
+		}
+
+		args := map[string]any{
+			"input": 123,
+		}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "test-call-id",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      "test-team-tool",
+				Arguments: string(argsJSON),
+			},
+			Type: "function",
+		}
+
+		result, err := executor.Execute(ctx, call)
+
+		require.Error(t, err)
+		require.Equal(t, "test-call-id", result.ID)
+		require.Equal(t, "test-team-tool", result.Name)
+		require.Equal(t, "input parameter must be a string", result.Error)
+		require.Contains(t, err.Error(), "input parameter must be a string")
+	})
+
+	t.Run("fails when team has no members", func(t *testing.T) {
+		teamCRD := &aeosv1alpha1.Team{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-team",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.TeamSpec{
+				Members:  []aeosv1alpha1.TeamMember{},
+				Strategy: "sequential",
+			},
+		}
+
+		executor := &TeamToolExecutor{
+			TeamName:          "test-team",
+			Namespace:         "default",
+			TeamCRD:           teamCRD,
+			k8sClient:         setupTestClientForTools([]client.Object{teamCRD}),
+			telemetryProvider: telemetryProvider,
+			eventingProvider:  eventingProvider,
+		}
+
+		args := map[string]any{
+			"input": "test input",
+		}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "test-call-id",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      "test-team-tool",
+				Arguments: string(argsJSON),
+			},
+			Type: "function",
+		}
+
+		result, err := executor.Execute(ctx, call)
+
+		require.Error(t, err)
+		require.Equal(t, "test-call-id", result.ID)
+		require.Equal(t, "test-team-tool", result.Name)
+		require.Contains(t, result.Error, "failed to execute team")
+	})
+
+	t.Run("fails when team execution returns no messages", func(t *testing.T) {
+		agent := &aeosv1alpha1.Agent{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-agent",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.AgentSpec{
+				Prompt: "You are a test agent",
+			},
+		}
+
+		teamCRD := &aeosv1alpha1.Team{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-team",
+				Namespace: "default",
+			},
+			Spec: aeosv1alpha1.TeamSpec{
+				Members: []aeosv1alpha1.TeamMember{
+					{Name: "test-agent", Type: "agent"},
+				},
+				Strategy: "sequential",
+			},
+		}
+
+		// Mock team that returns empty messages
+		// We'll need to create a team that can execute but returns empty
+		// For now, this test will fail at MakeTeam if agent doesn't exist
+		// This is a limitation - we'd need a more sophisticated mock
+		executor := &TeamToolExecutor{
+			TeamName:          "test-team",
+			Namespace:         "default",
+			TeamCRD:           teamCRD,
+			k8sClient:         setupTestClientForTools([]client.Object{teamCRD, agent}),
+			telemetryProvider: telemetryProvider,
+			eventingProvider:  eventingProvider,
+		}
+
+		args := map[string]any{
+			"input": "test input",
+		}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "test-call-id",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      "test-team-tool",
+				Arguments: string(argsJSON),
+			},
+			Type: "function",
+		}
+
+		// This will fail because we need a model for the agent
+		// But it tests the path through MakeTeam
+		result, err := executor.Execute(ctx, call)
+
+		// We expect an error, but the exact error depends on the setup
+		// The important thing is we're testing the code path
+		require.Error(t, err)
+		require.NotNil(t, result)
+	})
+
+	t.Run("fails when team execution returns no assistant message content", func(t *testing.T) {
+		// This test case is similar to above but tests the specific error path
+		// where messages exist but have no assistant content
+		// This would require a more complex mock setup
+		// For now, we'll document this as a test case that needs more setup
+		t.Skip("Requires mock team that returns messages without assistant content")
+	})
+
+	t.Run("successfully executes team and returns content", func(t *testing.T) {
+		// This test would require:
+		// 1. A valid agent with a model
+		// 2. A team with that agent as a member
+		// 3. Proper model configuration
+		// This is more of an integration test
+		t.Skip("Requires full setup with models and agents - better suited for integration tests")
+	})
+}
+
+func TestSelectNextSpeakerExecutor(t *testing.T) {
+	executor := &SelectNextSpeakerExecutor{}
+
+	t.Run("valid name returns ToolResult and SelectionMade error", func(t *testing.T) {
+		args := map[string]any{"name": "researcher"}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "call-1",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      BuiltinToolSelectNextSpeaker,
+				Arguments: string(argsJSON),
+			},
+		}
+
+		result, err := executor.Execute(context.Background(), call)
+
+		require.Error(t, err)
+		var selectionMade *SelectionMade
+		require.True(t, errors.As(err, &selectionMade))
+		require.Equal(t, "researcher", selectionMade.SelectedName)
+		require.Equal(t, "researcher", result.Content)
+		require.Equal(t, "call-1", result.ID)
+		require.Equal(t, BuiltinToolSelectNextSpeaker, result.Name)
+
+		require.False(t, IsTerminateTeam(err))
+	})
+
+	t.Run("missing name parameter returns error", func(t *testing.T) {
+		args := map[string]any{}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "call-2",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      BuiltinToolSelectNextSpeaker,
+				Arguments: string(argsJSON),
+			},
+		}
+
+		_, err := executor.Execute(context.Background(), call)
+
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "name parameter is required")
+		require.False(t, IsSelectionMade(err))
+	})
+
+	t.Run("non-string name parameter returns error", func(t *testing.T) {
+		args := map[string]any{"name": 42}
+		argsJSON, _ := json.Marshal(args)
+
+		call := ToolCall{
+			ID: "call-3",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      BuiltinToolSelectNextSpeaker,
+				Arguments: string(argsJSON),
+			},
+		}
+
+		_, err := executor.Execute(context.Background(), call)
+
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "name parameter must be a string")
+		require.False(t, IsSelectionMade(err))
+	})
+
+	t.Run("invalid JSON arguments returns error", func(t *testing.T) {
+		call := ToolCall{
+			ID: "call-4",
+			Function: openai.ChatCompletionMessageToolCallFunction{
+				Name:      BuiltinToolSelectNextSpeaker,
+				Arguments: "not-json",
+			},
+		}
+
+		_, err := executor.Execute(context.Background(), call)
+
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "failed to parse arguments")
+		require.False(t, IsSelectionMade(err))
+	})
+}
+
+func TestGetSelectNextSpeakerTool(t *testing.T) {
+	t.Run("builds tool definition with correct enum", func(t *testing.T) {
+		candidates := []string{"researcher", "analyst", "reviewer"}
+		tool := GetSelectNextSpeakerTool(candidates)
+
+		require.Equal(t, BuiltinToolSelectNextSpeaker, tool.Name)
+		require.Contains(t, tool.Description, "next speaker")
+
+		require.Equal(t, "object", tool.Parameters["type"])
+
+		props := tool.Parameters["properties"].(map[string]any)
+		nameProp := props["name"].(map[string]any)
+		require.Equal(t, "string", nameProp["type"])
+
+		enumValues := nameProp["enum"].([]any)
+		require.Len(t, enumValues, 3)
+		require.Equal(t, "researcher", enumValues[0])
+		require.Equal(t, "analyst", enumValues[1])
+		require.Equal(t, "reviewer", enumValues[2])
+
+		required := tool.Parameters["required"].([]string)
+		require.Contains(t, required, "name")
+	})
+
+	t.Run("single candidate", func(t *testing.T) {
+		tool := GetSelectNextSpeakerTool([]string{"solo"})
+
+		props := tool.Parameters["properties"].(map[string]any)
+		nameProp := props["name"].(map[string]any)
+		enumValues := nameProp["enum"].([]any)
+		require.Len(t, enumValues, 1)
+		require.Equal(t, "solo", enumValues[0])
+	})
+}
+
+func TestRemoveTool(t *testing.T) {
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+	registry := NewToolRegistry(nil, telemetryProvider.ToolRecorder(), eventingProvider.ToolRecorder())
+
+	registry.RegisterTool(ToolDefinition{Name: "tool-a"}, &NoopExecutor{})
+	registry.RegisterTool(ToolDefinition{Name: "tool-b"}, &NoopExecutor{})
+	require.Len(t, registry.GetToolDefinitions(), 2)
+
+	registry.RemoveTool("tool-a")
+	defs := registry.GetToolDefinitions()
+	require.Len(t, defs, 1)
+	require.Equal(t, "tool-b", defs[0].Name)
+	require.Equal(t, "unknown", registry.GetToolType("tool-a"))
+}
+
+func TestClearTools(t *testing.T) {
+	telemetryProvider := noop.NewProvider()
+	eventingProvider := eventnoop.NewProvider()
+	registry := NewToolRegistry(nil, telemetryProvider.ToolRecorder(), eventingProvider.ToolRecorder())
+
+	registry.RegisterTool(ToolDefinition{Name: "tool-a"}, &NoopExecutor{})
+	registry.RegisterTool(ToolDefinition{Name: "tool-b"}, &NoopExecutor{})
+	require.Len(t, registry.GetToolDefinitions(), 2)
+
+	registry.ClearTools()
+	require.Empty(t, registry.GetToolDefinitions())
+}

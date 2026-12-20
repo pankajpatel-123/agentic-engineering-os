@@ -1,0 +1,7 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1prealpha1
+kind: ExecutionEngine
+metadata:
+  name: invalid-executionengine-missing-address
+spec:
+  # Missing required address field - should fail admission
+  description: "engine without address"

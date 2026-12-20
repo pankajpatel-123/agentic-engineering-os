@@ -1,0 +1,18 @@
+apiVersion: v2
+name: localhost-gateway
+description: AEOS Gateway for Local Development
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  category: Networking
+  licenses: Apache-2.0
+  aeos.pankajpatel-123.github.io/service: localhost-gateway
+  aeos.pankajpatel-123.github.io/resources: service
+  installs: Gateway API CRDs, nginx-gateway-fabric controller, localhost Gateway
+  usage: Provides *.namespace.127.0.0.1.nip.io:8080 routing for all services
+dependencies:
+  - name: nginx-gateway-fabric
+    version: 2.0.2
+    condition: nginxGateway.install
+    repository: oci://ghcr.io/nginx/charts

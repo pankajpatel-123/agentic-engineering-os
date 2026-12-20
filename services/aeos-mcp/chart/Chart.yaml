@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aeos-mcp
+description: AEOS MCP server for Model Context Protocol integration
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  aeos.pankajpatel-123.github.io/service: aeos-mcp
+  aeos.pankajpatel-123.github.io/resources: service,mcpserver

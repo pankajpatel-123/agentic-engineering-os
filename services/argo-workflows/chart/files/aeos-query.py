@@ -1,0 +1,166 @@
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+FILES = {
+    "query": "/tmp/query.json",  # NOSONAR - single-app container, no other users share /tmp
+    "response": "/tmp/response.txt",  # NOSONAR - single-app container, no other users share /tmp
+    "phase": "/tmp/phase.txt",  # NOSONAR - single-app container, no other users share /tmp
+    "conversation": "/tmp/conversation-id.txt",  # NOSONAR - single-app container, no other users share /tmp
+}
+
+def fail(message):
+    write_file("response", message)
+    print("aeos-query: " + message, file=sys.stderr)
+    sys.exit(1)
+
+def write_file(file_name, text):
+    with open(FILES[file_name], mode="w+") as f:
+        f.write(text)
+
+def create_file(file_name):
+    write_file(file_name, "")
+
+def kubectl(args, stdin=None):
+    return subprocess.run(
+        ["kubectl", *args],
+        input=stdin,
+        text=True,
+        capture_output=True,
+    )
+
+def parse_target():
+    target = os.environ["AEOS_TARGET"]
+
+    if "/" not in target:
+        fail("invalid target '" + target + "': expected type/name (e.g. agent/weather)")
+
+    target_type, target_name = target.split("/", 1)
+    if target_type not in ("agent", "team", "model", "tool"):
+        fail("invalid target type '" + target_type + "': expected one of agent|team|model|tool")
+    if not target_name:
+        fail("invalid target '" + target + "': name is empty")
+    
+    return target_type, target_name
+
+def clean_metadata(query_obj):
+    metadata = query_obj.get("metadata") or {}
+    metadata.pop("managedFields", None)
+    annotations = metadata.get("annotations") or {}
+    annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+    if not annotations:
+        metadata.pop("annotations", None)
+    return query_obj
+
+def parse_parameters():
+    try:
+        parameters = json.loads(os.environ["AEOS_PARAMETERS"])
+        if not isinstance(parameters, list):
+            raise ValueError
+    except ValueError:
+        fail("invalid parameters: expected a JSON array of {name,value} objects")
+
+    return parameters
+
+def hex_id(seed, length):
+    return hashlib.sha256(seed.encode()).hexdigest()[:length]
+
+def argo_annotations():
+    workflow_uid = os.environ.get("AEOS_ARGO_WORKFLOW_UID", "")
+    node_id = os.environ.get("AEOS_ARGO_NODE_ID", "")
+    if not workflow_uid or not node_id:
+        return {}
+    trace_id = hex_id("argo-workflow:" + workflow_uid, 32)
+    span_id = hex_id("argo-node:" + workflow_uid + ":" + node_id, 16)
+    return {"aeos.pankajpatel-123.github.io/traceparent": "00-" + trace_id + "-" + span_id + "-01"}
+
+def main(): # NOSONAR - main function of a script.
+    write_file("query", "{}")
+    create_file("response")
+    create_file("phase")
+    create_file("conversation")
+
+    target_type, target_name = parse_target()
+
+    parameters = parse_parameters()
+
+    workflow = os.environ["AEOS_WORKFLOW_NAME"]
+    query_name = os.environ["AEOS_QUERY_NAME"] or "q-" + workflow + "-" + os.environ["AEOS_POD_NAME"]
+    timeout = os.environ["AEOS_TIMEOUT"]
+
+    spec = {
+        "input": os.environ["AEOS_INPUT"],
+        "target": {"type": target_type, "name": target_name},
+        "timeout": timeout,
+        "parameters": parameters,
+    }
+
+    if os.environ["AEOS_TTL"]:
+        spec["ttl"] = os.environ["AEOS_TTL"]
+    spec["sessionId"] = os.environ["AEOS_SESSION_ID"] or "wf-" + workflow
+    conversation_id = os.environ["AEOS_CONVERSATION_ID"] or str(uuid.uuid4())
+    spec["conversationId"] = conversation_id
+    if os.environ["AEOS_MEMORY"]:
+        spec["memory"] = {"name": os.environ["AEOS_MEMORY"]}
+    if os.environ["AEOS_SERVICE_ACCOUNT"]:
+        spec["serviceAccount"] = os.environ["AEOS_SERVICE_ACCOUNT"]
+
+    query_manifest = {
+        "apiVersion": "aeos.pankajpatel-123.github.io/v1alpha1",
+        "kind": "Query",
+        "metadata": {
+            "name": query_name,
+            "labels": {
+                "workflow": workflow
+            },
+            "annotations": argo_annotations(),
+        },
+        "spec": spec,
+    }
+
+    result = kubectl(["apply", "-f", "-"], stdin=json.dumps(query_manifest))
+
+    if result.returncode != 0:
+        fail("failed to create Query " + query_name + ": " + result.stderr.strip())
+
+    kubectl(["wait", "--for=condition=Completed", "--timeout=" + timeout, "query/" + query_name])
+
+    phase = ""
+    query_obj = {}
+    for _ in range(30):
+        result = kubectl(["get", "query", query_name, "-o", "json"])
+        if result.returncode == 0:
+            query_obj = clean_metadata(json.loads(result.stdout))
+            write_file("query", json.dumps(query_obj, separators=(",", ":")))
+            phase = (query_obj.get("status") or {}).get("phase", "")
+        else:
+            query_obj = {}
+            write_file("query", "{}")
+            phase = ""
+        if phase in ("done", "error"):
+            break
+        time.sleep(1)
+
+    status = query_obj.get("status") or {}
+
+    write_file("phase", phase)
+    write_file("response", (status.get("response") or {}).get("content", ""))
+    write_file("conversation", conversation_id)
+
+    if phase == "done":
+        print("Query " + query_name + " completed: done")
+        sys.exit(0)
+    else:
+        print(
+            "Query " + query_name + " did not complete successfully (phase: " + (phase or "<none>") + ")",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,145 @@
+---
+title: Quickstart
+description: Install AEOS, verify it, and create your first model and agent from the dashboard
+---
+
+# Quickstart
+
+Get AEOS running on a local Kubernetes cluster, verify the install, then open the dashboard and create your first model and agent.
+
+## 1. Prerequisites
+
+AEOS runs on a Kubernetes cluster and is managed with the `aeos` CLI. You'll need:
+
+| Requirement | Notes |
+| --- | --- |
+| **A Kubernetes cluster** | [Minikube](https://minikube.sigs.k8s.io/docs/start), [Kind](https://kind.sigs.k8s.io/docs/user/quick-start/), or [Docker Desktop](https://docs.docker.com/desktop/kubernetes/), with **≥ 2 CPU and 4 GiB RAM** free. |
+| **[Node.js](https://nodejs.org/en/download)** (18+) | Provides `npm`, used to install the `aeos` CLI. |
+| **[Helm](https://helm.sh/docs/intro/install/)** | AEOS installs its components as Helm releases. |
+| **[kubectl](https://kubernetes.io/docs/tasks/tools/)** | Configured to talk to your cluster (`kubectl get nodes` should work). |
+| **An LLM API key** | OpenAI, Azure OpenAI, or Anthropic — for the model you create in step 4. |
+
+Build the AEOS CLI from the repository root in Bash.
+
+```bash
+cd tools/aeos-cli
+npm ci
+npm run build
+npm link
+cd ../..
+```
+
+`aeos` bundles a status check (next section) that flags anything missing.
+
+## 2. Install AEOS
+
+With your cluster running and `kubectl` pointed at it:
+
+```bash
+aeos install
+```
+
+> **Pin a version** with `aeos install --aeos-version 0.1.50`. If the version doesn't exist, install continues with a warning. See [GitHub releases](https://github.com/pankajpatel-123/agentic-engineering-os/releases) for available versions. For per-component installs, RBAC, and remote clusters, see [Deploying AEOS](/operations-guide/deploying-aeos).
+
+## 3. Verify the installation
+
+Run the built-in status check:
+
+```bash
+aeos status
+```
+
+It reports system dependencies, cluster access, and the health of each AEOS service:
+
+```text
+system dependencies:
+  ✓ installed node v22.0.0
+  ✓ installed kubectl v1.33
+  ✓ installed helm v3.18.4
+  ✓ installed minikube v1.36.0
+
+cluster access:
+  ✓ accessible minikube default minikube
+
+AEOS services:
+  ✓ healthy aeos-api default 1/1 replicas ready
+  ✓ healthy aeos-dashboard default 1/1 replicas ready
+  ✓ healthy aeos-mcp default 1/1 replicas ready
+  ✓ healthy aeos-broker default 1/1 replicas ready
+
+aeos status:
+  ✓ ready aeos-controller aeos-system 1/1 replicas ready
+  ● default model not available
+```
+
+A `default model not available` line is expected at this stage — you'll add one next. You can also check with `kubectl`:
+
+```bash
+kubectl get pods -n aeos-system
+kubectl get pods -n default
+```
+
+## 4. Open the dashboard, add a model, and add an agent
+
+### Open the dashboard
+
+```bash
+aeos dashboard
+```
+
+This opens the AEOS dashboard in your browser.
+
+### Add a model
+
+Agents need a model. The conventional first model is named `default` — agents that don't pin a model fall back to it.
+
+1. Go to **Models** in the left nav and click **Add Model**.
+2. Fill the form:
+
+| Field | Value |
+| --- | --- |
+| **Name** | `default` |
+| **Provider** | e.g. `OpenAI` |
+| **Model** | e.g. `gpt-4o-mini` |
+| **API Key** | Hit **Add New** to create a secret with your API key |
+| **Base URL** | The provider's API URL |
+
+3. Hit **Create Model**.
+
+![Add Model form filled in for the default OpenAI model](/models/add-form.png)
+
+See [Models](/user-guide/models) for every provider and field.
+
+> Prefer the CLI? `aeos models create default` walks you through the same setup interactively.
+
+### Add an agent
+
+1. Go to **Agent Builder → Agents** in the left nav and click **Create Agent**.
+2. Fill the form:
+
+| Field | Notes |
+| --- | --- |
+| **Name** | Required. Lowercase, k8s name rules. |
+| **Agent Prompt** | The system prompt, e.g. *"You are a helpful assistant. Answer concisely."* |
+| **Description** | Shown in the agent list and team picker. |
+| **Model** | Leave as `None (Unset)` to use the `default` model you just created. |
+| **Tools** | Optional — a checklist grouped by source. |
+
+3. Hit **Create Agent**.
+
+![Create Agent form filled in for a support agent](/agents/add-form.png)
+
+### Try it
+
+Open the agent and use the chat panel on the right, or run a query from the CLI:
+
+```bash
+aeos query agent/my-agent "What is the capital of France?"
+```
+
+## Next steps
+
+- [Models](/user-guide/models) — every provider, auth method, and field.
+- [Agents](/user-guide/agents) — prompts, parameters, tools, and execution engines.
+- [Run queries / chat with agents and teams](/user-guide/queries) — multi-turn conversations, parameters, and the API.
+- [Troubleshooting](/reference/troubleshooting) — common install and runtime issues.

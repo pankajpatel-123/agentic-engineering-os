@@ -1,0 +1,824 @@
+import { Tabs } from 'nextra/components'
+
+# AEOS Authentication System
+
+AEOS implements a comprehensive authentication system supporting both user authentication and service-to-service authentication. The system includes OpenID Connect (OIDC) for user access to the dashboard and HTTP Basic Authentication with API keys for programmatic service access.
+
+## Overview
+
+The authentication system consists of several key components:
+
+## **User Authentication (Dashboard)**
+- **OIDC Provider Integration**: Connects to any OIDC-compliant identity provider
+- **Session Management**: Handles user sessions with automatic token refresh
+- **Middleware Authentication**: Protects routes and proxies API calls with authentication
+- **Frontend Integration**: Provides user authentication state across React components
+- **Token Management**: Automatic access token refresh and propagation to backend services
+
+## **Service Authentication (APIs)**
+- **API Key Management**: Create, manage, and revoke API keys for service-to-service communication
+- **HTTP Basic Authentication**: Secure authentication using API key credentials
+- **Flexible Authentication Modes**: Support for OIDC-only, API key-only, or hybrid authentication
+- **Kubernetes Secret Storage**: API keys stored securely as Kubernetes secrets with bcrypt hashing
+
+## Architecture
+
+```
+┌─────────────────┐    ┌──────────────────┐    ┌─────────────────┐
+│   User Browser  │    │   AEOS Engineering Console  │    │  AEOS API Server │
+│                 │    │                  │    │                 │
+│  ┌─────────────┐│    │ ┌──────────────┐ │    │ ┌─────────────┐ │
+│  │ React App   ││    │ │ NextAuth.js  │ │    │ │ API Services│ │
+│  │ Components  ││    │ │ + Middleware │ │    │ │             │ │
+│  └─────────────┘│    │ └──────────────┘ │    │ └─────────────┘ │
+└─────────────────┘    └──────────────────┘    └─────────────────┘
+         │                        │                        │
+         │ 1. Access protected    │                        │
+         │    page                │                        │
+         ├───────────────────────>│                        │
+         │                        │ 2. Check auth          │
+         │                        │    middleware          │
+         │                        │                        │
+         │ 3. Redirect to OIDC    │                        │
+         │    if unauthenticated  │                        │
+         │<───────────────────────┤                        │
+         │                        │                        │
+         │ 4. API calls with      │ 5. Proxy with Bearer   │
+         │    session context     │    token               │
+         ├───────────────────────>├───────────────────────>│
+         │                        │                        │
+```
+
+## Configuration
+
+### Environment Variables
+
+The AEOS Engineering Console uses environment variables for authentication configuration. You can find a complete template in the `.env.example` file in the dashboard directory.
+
+The following environment variables are required for authentication:
+
+#### Core Authentication Settings
+```bash
+# NextAuth.js Configuration
+AUTH_SECRET="your-secret-key-here"                    # Required: JWT signing secret (used to encrypt tokens)
+BASE_URL="http://localhost:3000"                      # Required: Base URL of the Next.js application
+AUTH_URL="http://localhost:3000/api/auth"             # Required: URL used for handling auth related calls
+
+# OIDC Provider Configuration  
+OIDC_PROVIDER_ID="your-provider-id"                  # Required: Custom ID for the OIDC provider
+OIDC_ISSUER_URL="https://your-oidc-provider.com"     # Required: OIDC issuer URL
+OIDC_CLIENT_ID="your-client-id"                      # Required: OIDC client ID
+OIDC_CLIENT_SECRET="your-client-secret"              # Optional: OIDC client secret
+OIDC_PROVIDER_NAME="Your Provider"                   # Optional: Display name for the OIDC provider in UI
+OIDC_SCOPES="openid email profile"                   # Optional: Space-separated OAuth scopes (defaults to "openid email profile")
+
+# Authentication Mode
+AUTH_MODE="hybrid"                                    # Required: see Authentication Modes section below
+```
+
+### Authentication Modes
+
+The `AUTH_MODE` environment variable controls the authentication behavior:
+
+- **`sso`**: OIDC/JWT authentication only. Users must authenticate with the OIDC provider. Service-to-service access requires JWT tokens.
+- **`basic`**: API key authentication only. All access requires HTTP Basic Authentication with API keys. Dashboard authentication is disabled.
+- **`hybrid`** (recommended): Both OIDC and API key authentication. Users can access the dashboard via OIDC, services can use API keys.
+- **`open`**: No authentication required. The application allows unrestricted access without signing in.
+
+> ⚠️ **Security Warning**: Only use `AUTH_MODE=open` in development or trusted environments. Production deployments should use `hybrid` or `sso`.
+
+> ⚠️ **Invalid Values**: If `AUTH_MODE` is set to an invalid value (not `sso`, `basic`, `hybrid`, or `open`), it will automatically default to `open` for development safety. A warning will be logged when this occurs.
+
+### OIDC Provider Setup
+
+The dashboard supports any OIDC-compliant identity provider. Configure your provider with:
+
+#### Redirect URIs
+Configure your OIDC provider with the following callback URL pattern:
+```
+https://your-domain.com/api/auth/callback/{OIDC_PROVIDER_ID}
+```
+
+For example, if your `OIDC_PROVIDER_ID=mid`, the callback URL would be:
+```
+https://your-domain.com/api/auth/callback/mid
+```
+
+> **Note**: This callback URL is handled by the `/api/auth/[...nextauth]` catch-all route, which processes the `callback/mid` path segment to identify the provider and complete the OIDC authorization code flow.
+
+#### Logout URIs  
+```
+https://your-domain.com/signout
+```
+
+#### Scopes
+
+By default the dashboard requests `openid email profile`:
+- `openid` - Core OIDC functionality
+- `profile` - User profile information
+- `email` - User email address
+
+Override the requested scopes with the `OIDC_SCOPES` environment variable (space-separated). This is useful when a provider requires additional scopes. For example, some providers (such as Dex) only issue refresh tokens when `offline_access` is requested, which is required to keep sessions alive:
+
+```bash
+OIDC_SCOPES="openid email profile offline_access"
+```
+
+If `OIDC_SCOPES` is unset or empty, it falls back to the default `openid email profile`.
+
+## Components and Hooks
+
+### Authentication Hooks
+
+#### useSession()
+Access the current user session from NextAuth.js:
+
+```tsx
+import { useSession } from "next-auth/react";
+
+export function MyComponent() {
+  const { data: session, status } = useSession();
+  
+  if (status === "loading") return <div>Loading...</div>;
+  if (status === "unauthenticated") return <div>Not authenticated</div>;
+  
+  return <div>Welcome, {session?.user?.name}!</div>;
+}
+```
+
+#### useRefreshAccessToken()
+Automatically handles token refresh on window focus and interval:
+
+```tsx
+import { useRefreshAccessToken } from "@/hooks/useRefreshAccessToken";
+
+export function DashboardLayout({ children }: { children: React.ReactNode }) {
+  useRefreshAccessToken(); // Handles automatic token refresh
+  
+  return <div>{children}</div>;
+}
+```
+
+#### useAutoSignout()
+Automatically signs out users when their session expires:
+
+```tsx
+import { useAutoSignout } from "@/hooks/useAutoSignout";
+
+export function DashboardLayout({ children }: { children: React.ReactNode }) {
+  useAutoSignout(); // Handles automatic signout on expiration
+  
+  return <div>{children}</div>;
+}
+```
+
+### Authentication Components
+
+#### UserDetails
+Displays current user information with avatar:
+
+```tsx
+import { UserDetails } from "@/components/user";
+
+export function AppSidebar() {
+  return (
+    <div>
+      <UserDetails /> {/* Shows user name, email, and avatar */}
+    </div>
+  );
+}
+```
+
+#### SessionProvider
+Provides session context to the entire application:
+
+```tsx
+import { SessionProvider } from "next-auth/react";
+import { auth } from "@/auth";
+
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const session = await auth(); // Server-side session
+  
+  return (
+    <SessionProvider session={session}>
+      {children}
+    </SessionProvider>
+  );
+}
+```
+
+## Middleware Authentication
+
+The middleware handles route protection and API proxying with automatic token injection.
+
+### Route Protection
+
+All dashboard routes (except auth routes) are protected by default:
+
+```typescript
+export const config = {
+  matcher: '/((?!api/auth|signout|_next/static|_next/image|favicon.ico).*)'
+};
+```
+
+### API Token Proxying
+
+API calls to `/api/*` are automatically:
+1. Proxied to the backend AEOS API service
+2. Enhanced with authentication headers
+3. Configured with forwarding headers for backend context
+
+```typescript
+// Middleware automatically adds these headers:
+headers.set('Authorization', `Bearer ${token.access_token}`);
+headers.set('X-Forwarded-Prefix', '/api');
+headers.set('X-Forwarded-Host', request.headers.get('host'));
+headers.set('X-Forwarded-Proto', request.nextUrl.protocol);
+```
+
+## API Routes
+
+### Authentication Endpoints
+
+#### `/api/auth/signin`
+Custom signin endpoint that overrides the default NextAuth.js signin:
+
+```typescript
+// GET /api/auth/signin?callbackUrl=/dashboard
+// Custom implementation that directly redirects to OIDC provider
+// Bypasses NextAuth.js default signin page
+```
+
+This custom route uses the configured `OIDC_PROVIDER_ID` to redirect users directly to the OIDC provider, preserving the callback URL for post-authentication navigation.
+
+#### `/api/auth/[...nextauth]`
+NextAuth.js catch-all route that handles all authentication endpoints:
+
+```typescript
+// Handles all auth-related requests including:
+// - /api/auth/signin
+// - /api/auth/callback/{provider}
+// - /api/auth/signout
+// - /api/auth/session
+// - /api/auth/providers
+// - /api/auth/csrf
+```
+
+This single route exports the GET and POST handlers from the main auth configuration and manages the complete OIDC flow including authorization code exchange and session creation.
+
+#### `/api/auth/federated-signout`
+Implements federated logout with the OIDC provider:
+
+```typescript
+// GET /api/auth/federated-signout
+// Redirects to OIDC provider's end_session_endpoint
+// Includes id_token_hint and post_logout_redirect_uri
+```
+
+This endpoint performs a complete logout by redirecting to the OIDC provider's `end_session_endpoint` to terminate the session on both the dashboard and the identity provider.
+
+> ⚠️ **OIDC Provider Compatibility Warning**: Some OIDC providers may not properly handle the `end_session_endpoint` call or may not support all the required parameters (`id_token_hint`, `post_logout_redirect_uri`, `client_id`). This can result in sessions getting stuck on the provider side, causing issues with proper signout. See [Federated Logout Issues](#federated-logout-issues) in the troubleshooting section for more details.
+
+### Authentication Flow
+
+The authentication flow varies based on the `AUTH_MODE` setting:
+
+#### SSO Mode (`AUTH_MODE=sso`)
+1. **Initial Access**: User accesses protected route
+2. **Middleware Check**: Middleware validates session
+3. **Redirect to OIDC**: If unauthenticated, redirect to `/api/auth/signin`
+4. **OIDC Provider**: User authenticates with external provider
+5. **Callback Processing**: OIDC callback creates NextAuth session
+6. **Session Storage**: Session stored securely with HTTP-only cookies
+7. **API Token Injection**: Middleware adds Bearer token to backend API calls
+
+#### Basic Mode (`AUTH_MODE=basic`)
+1. **API Key Required**: All requests must include HTTP Basic Authentication headers
+2. **No Dashboard Authentication**: OIDC authentication is disabled
+3. **Service-to-Service Only**: Designed for headless/API-only deployments
+
+#### Hybrid Mode (`AUTH_MODE=hybrid`)
+1. **Dashboard Users**: Authenticate via OIDC/JWT (same as SSO mode)
+2. **Service Access**: Use HTTP Basic Authentication with API keys
+3. **Flexible Access**: Both authentication methods work on all API endpoints
+4. **Recommended**: Best for production with both human and service users
+
+#### Open Mode (`AUTH_MODE=open`)
+1. **Initial Access**: User accesses any route
+2. **No Authentication**: Middleware allows all requests to pass through
+3. **Direct API Access**: API calls are proxied directly without authentication headers
+
+> **Note**: In open mode, no authentication tokens are added to backend API calls. The backend must be configured to handle unauthenticated requests appropriately.
+
+## API Key Authentication
+
+AEOS supports HTTP Basic Authentication using API keys for service-to-service communication. This authentication method is ideal for programmatic access, CI/CD systems, and headless services.
+
+### API Key Namespace Scoping
+
+API keys in AEOS are **namespace-scoped** for multi-tenant security:
+
+- Each namespace maintains its own set of API keys
+- API keys are stored as Kubernetes secrets with type `aeos.pankajpatel-123.github.io/api-key`
+- Service accounts only have permissions within their deployment namespace
+- True tenant isolation: Tenant A cannot access Tenant B's API keys
+
+This design ensures that in multi-tenant deployments, each tenant's API keys remain private and isolated from other tenants. When you create an API key, it is stored in the current namespace context (or the namespace you specify explicitly).
+
+### Creating API Keys
+
+API keys can be created through the AEOS Engineering Console (when `AUTH_MODE=hybrid` or `AUTH_MODE=sso`) or directly via API endpoints.
+
+#### Via Dashboard
+1. Navigate to **Service API Keys** in the dashboard sidebar
+2. Click **Add API Key**
+3. Provide a descriptive name and optional expiration date
+4. Copy the generated public and secret keys immediately (secret is shown only once)
+
+#### Via API Endpoint
+```bash
+# Create in current namespace
+curl -X POST http://localhost:8000/v1/api-keys \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "My Service Key",
+    "expires_at": "2024-12-31T23:59:59Z"
+  }'
+```
+
+**Note:** The API key will be stored in the current namespace only. You must authenticate against the AEOS API instance in the same namespace where the API key was created.
+
+**Note:** When impersonation is enabled (`AUTH_MODE=hybrid` or `sso`), creating an API key requires the same permission your identity would need to create a Secret directly in the namespace. This is checked with a `SelfSubjectAccessReview` against the requesting user, the same mechanism used elsewhere in the API.
+
+> **Breaking change:** In `AUTH_MODE=hybrid` deployments with impersonation enabled, API keys created before this authorization check was introduced have no recorded creator and will no longer authenticate. Recreate any such key through the endpoint above so it is minted under an identity with permission to create Secrets in the namespace, and update the credentials wherever the old key was in use. Deployments that don't combine `hybrid` mode with impersonation are unaffected.
+
+### Using API Keys
+
+API keys use HTTP Basic Authentication where:
+- **Username**: Public key (starts with `pk-aeos-`)
+- **Password**: Secret key (starts with `sk-aeos-`)
+
+<Tabs items={['Python', 'curl', 'JavaScript']}>
+  <Tabs.Tab>
+    ```python
+    import requests
+    from requests.auth import HTTPBasicAuth
+
+    # API credentials
+    public_key = "pk-aeos-abcd1234efgh5678"
+    secret_key = "sk-aeos-wxyz9876uvst5432"
+
+    # Make authenticated request
+    response = requests.get(
+        "http://localhost:8000/v1/namespaces/default/agents",
+        auth=HTTPBasicAuth(public_key, secret_key)
+    )
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    curl -u "pk-aeos-abcd1234efgh5678:sk-aeos-wxyz9876uvst5432" \
+      http://localhost:8000/v1/namespaces/default/agents
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```javascript
+    const credentials = Buffer.from(`${publicKey}:${secretKey}`).toString('base64');
+
+    const response = await fetch('http://localhost:8000/v1/namespaces/default/agents', {
+      headers: {
+        'Authorization': `Basic ${credentials}`
+      }
+    });
+    ```
+  </Tabs.Tab>
+</Tabs>
+
+### API Key Management
+
+#### List API Keys
+```bash
+# List in current namespace
+GET /v1/api-keys
+```
+
+The list response includes `last_used_at`. AEOS updates this timestamp after successful API-key authentication, so operators can monitor for unexpected use of issued keys. To avoid a read and a patch on every authenticated request, writes are coalesced per key: the timestamp is only persisted when more than `API_KEY_LAST_USED_INTERVAL_SECONDS` (default 300) has passed since the last recorded write, so `last_used_at` has that resolution. Set the interval to `0` to persist on every authentication.
+
+When impersonation is enabled, listing and revoking API keys is scoped to the keys created by the requesting user.
+
+#### Create API Key
+```bash
+# Create in current namespace
+POST /v1/api-keys
+Content-Type: application/json
+
+{
+  "name": "Service Key Name",
+  "expires_at": "2024-12-31T23:59:59Z"  // Optional
+}
+```
+
+#### Revoke API Key
+```bash
+# Revoke in current namespace
+DELETE /v1/api-keys/{public_key}
+```
+
+### Security Considerations
+
+- **Secret Key Storage**: Secret keys are hashed using bcrypt before storage in Kubernetes secrets
+- **Single Display**: Secret keys are shown only once during creation - store them securely
+- **Namespace Isolation**: API keys are namespace-scoped for multi-tenant security
+- **Tenant Isolation**: Each tenant's API keys are isolated (cannot access other tenants' keys)
+- **Kubernetes RBAC**: Service accounts only have permissions within their deployment namespace
+- **Expiration**: API keys can have optional expiration dates for enhanced security
+- **Usage Signal**: Successful API-key authentication updates `last_used_at` for monitoring and audit review
+- **Retention**: Revoked and expired API keys are kept for 90 days for audit trails, then deleted — see [Revoked and Expired Key Retention](#revoked-and-expired-key-retention)
+- **Creation Authorization**: With impersonation enabled, creating an API key requires the same permission as creating a Secret in the namespace, and listing/revoking keys is scoped to their creator
+- **Legacy Key Rejection**: In `hybrid` mode with impersonation enabled, keys with no recorded creator (minted before this authorization check existed) are rejected at authentication — see the breaking-change note above
+- **Per-Namespace Storage**: API keys are stored as Kubernetes secrets in their respective namespaces for true tenant isolation
+
+### Revoked and Expired Key Retention
+
+Revoking a key marks its Secret inactive and records `deletedAt`. Revoked and expired keys stop authenticating immediately. aeos-api keeps the Secret for audit review, then deletes it once the retention period has passed. The period starts at revocation or expiry, whichever comes first. A key created with an expiry already in the past counts from its creation.
+
+Cleanup does not run when `READ_ONLY_MODE=true`. A Secret marked inactive without a `deletedAt`, which AEOS never writes, is kept and logged as a warning on each run.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `API_KEY_RETENTION_SECONDS` | `7776000` (90 days) | How long a revoked or expired key's Secret is kept after it stops working. `0` keeps them indefinitely. |
+| `API_KEY_REAPER_INTERVAL_SECONDS` | `3600` (1 hour) | How often aeos-api checks for revoked or expired keys past retention. |
+
+Both are listed with their defaults in the aeos-api chart's `app.env`. Change the `value` of the entry to override it. Helm replaces lists whole, so a values file that sets `app.env` must repeat every entry it needs, not just these two.
+
+## Security Features
+
+### Token Security
+- **HTTP-Only Cookies**: Session tokens never exposed to client JavaScript
+- **Secure Transmission**: All auth communication over HTTPS in production
+- **Token Refresh**: Automatic access token refresh before expiration
+- **Backend Isolation**: Access tokens only sent to backend, never exposed to frontend
+
+### Session Management
+- **Automatic Expiration**: NextAuth issues encrypted JWT tokens with a 30-minute TTL. Sessions are refreshed during active use but expire after 30 minutes of inactivity
+- **Window Focus Refresh**: JWT refreshed when user returns to tab
+- **Interval Refresh**: Periodic refresh of OIDC access and refresh tokens from the identity provider (every 10 minutes)
+- **Error Handling**: Automatic redirect to signin on token refresh failure
+
+### Route Protection
+- **Middleware Guards**: All routes protected by authentication middleware
+- **Callback URL Preservation**: Original destination preserved during auth flow
+- **Public Route Exclusions**: Auth routes and static assets excluded from protection
+
+### High Availability
+- Session state stored in JWT cookies (stateless)
+- No session storage requirements
+- Supports horizontal scaling
+
+## User Impersonation
+
+When users access AEOS through the Dashboard or API with SSO authentication, all Kubernetes API calls
+normally use the aeos-api service account. This bypasses any RBAC rules configured for individual users.
+
+User impersonation forwards the SSO user's identity to Kubernetes via
+`Impersonate-User` and `Impersonate-Group` headers, so K8s RBAC applies to the actual user.
+
+This is also what makes user attribution appear in the Kubernetes audit log. See [Audit Trail](/operations-guide/audit-trail).
+
+### When impersonation applies
+
+| Auth Mode | Impersonation | Reason |
+|-----------|--------------|--------|
+| `sso` | Yes | User identity available in JWT |
+| `hybrid` (JWT path) | Yes | Same as SSO |
+| `hybrid` (API key path) | No | API keys are machine identities |
+| `basic` | No | Service-to-service, no human user |
+| `open` | No | No authentication |
+
+Writes through the [generic resources API](/reference/aeos-apis#generic-resources-api) are stricter for signed-in users. They back WorkflowTemplate authoring, running a template, and deleting an execution engine in the dashboard, and they can make Argo run containers. In `sso` and `hybrid` mode, a signed-in user's write runs only as that user: it needs impersonation enabled and is never retried as the service account under fallback. API keys and `open` mode keep running as the service account.
+
+### Configuration
+
+Helm values:
+
+```yaml
+impersonation:
+  enabled: true
+  fallback: false
+  usernameClaim: email
+  groupsClaim: groups
+  prefix: ""
+```
+
+Or environment variables on aeos-api:
+
+```bash
+IMPERSONATION_ENABLED=true
+IMPERSONATION_USERNAME_CLAIM=email
+IMPERSONATION_GROUPS_CLAIM=groups
+IMPERSONATION_PREFIX=
+IMPERSONATION_FALLBACK=false
+```
+
+When `impersonation.enabled` is `true`, the Helm chart automatically grants the aeos-api service account
+permission to impersonate users and groups via a ClusterRole rule.
+
+### Claim mapping
+
+Different OIDC providers put identity information in different JWT claims.
+Dot-path notation is supported for nested claims (e.g., `realm_access.roles`).
+
+| Provider | `usernameClaim` | `groupsClaim` |
+|----------|----------------|---------------|
+| Azure Entra ID | `preferred_username` | `groups` |
+| Keycloak | `email` | `groups` or `realm_access.roles` |
+| Okta | `email` | `groups` |
+| Auth0 | `email` | `https://custom/claims/groups` |
+| Google | `email` | `groups` |
+
+The groups claim should be a JSON list. Each element becomes one Kubernetes group, even when it contains commas, and a string claim counts as a single group. With impersonation enabled, aeos-api rejects a token with `401` when its username or one of its groups starts with `system:`, the prefix Kubernetes reserves for its own identities.
+
+### RBAC setup
+
+AEOS ships viewer/editor/admin ClusterRoles for each resource type. These are role _definitions_ —
+create namespace-scoped RoleBindings to grant access to specific users or groups.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: aeos-admins-agents
+  namespace: default
+subjects:
+  - kind: Group
+    name: my-oidc-group
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: agent-editor-role
+  apiGroup: rbac.authorization.k8s.io
+```
+
+Available ClusterRoles follow the pattern `{resource}-{viewer|editor|admin}-role` for:
+`agent`, `model`, `query`, `team`, `tool`, `memory`, `mcpserver`, `a2aserver`, `a2atask`, `executionengine`.
+
+See `samples/rbac-test-bindings.yaml` for a complete example covering all resource types with two groups.
+
+> **Custom roles**: The default ClusterRoles above are a starting point. You can combine them, create entirely
+> new roles with fine-grained permissions, or scope them per namespace to match your organization's needs.
+> See the [Kubernetes RBAC documentation](https://kubernetes.io/docs/reference/access-authn-authz/rbac/) for
+> details on creating custom Roles, ClusterRoles, and bindings.
+
+### Migration path
+
+1. **Deploy with defaults** — `impersonation.enabled: false`. No behavioral change.
+2. **Create RoleBindings** — Bind SSO users/groups to AEOS ClusterRoles per namespace.
+3. **Enable fallback mode** — Set `enabled: true`, `fallback: true`. Monitor logs for `"Impersonation fallback"` warnings identifying users missing RBAC. Writes through the generic resources API are not retried, so users need RBAC for them before this step.
+4. **Fix RBAC gaps** — Create missing RoleBindings for users identified in logs.
+5. **Disable fallback** — Set `fallback: false`. K8s RBAC is now fully enforced.
+6. **Rollback** — Set `enabled: false` to revert to SA-based access.
+
+### Local development setup with Dex
+
+The quickest way to exercise the SSO path end to end is the DevSpace SSO profile, which deploys Dex with two hardcoded users and wires impersonation for you:
+
+```bash
+echo "127.0.0.1  dex.default.svc.cluster.local" | sudo tee -a /etc/hosts
+ENABLE_SSO=true devspace dev
+```
+
+See [Local Development](/developer-guide/local-development) for the users and what each can do. Note that Dex static passwords carry no `groups` claim, so the RBAC bindings match on username; use the Keycloak setup below to test group-based bindings such as `samples/rbac-test-bindings.yaml`.
+
+### Local development setup with Keycloak
+
+For local testing, you can run Keycloak as an OIDC provider via Docker:
+
+```bash
+docker run -d --name keycloak -p 8080:8080 \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin \
+  -e KC_BOOTSTRAP_ADMIN_PASSWORD=change_me \
+  quay.io/keycloak/keycloak:latest start-dev
+```
+
+**Configure Keycloak** (admin console at `http://localhost:8080/admin`):
+
+1. Create client `aeos-client-id` in the `master` realm with redirect URI `http://localhost:3000/api/auth/callback/keycloak`
+2. Enable "Direct access grants" on the client (useful for testing with curl)
+3. Add a groups mapper: Clients → `aeos-client-id` → Client scopes → `aeos-client-id-dedicated` → Add mapper → "Group Membership" with claim name `groups` and "Full group path" disabled
+4. Create groups (e.g., `aeos-admin`, `aeos-viewers`) and users with emails assigned to those groups
+
+**Dashboard `.env`:**
+
+```bash
+AUTH_MODE=sso
+OIDC_ISSUER_URL=http://localhost:8080/realms/master
+OIDC_CLIENT_ID=aeos-client-id
+OIDC_PROVIDER_ID=keycloak
+OIDC_PROVIDER_NAME=Keycloak
+BASE_URL=http://localhost:3000
+AUTH_URL=http://localhost:3000/api/auth
+AUTH_SECRET=<generate with: openssl rand -base64 32>
+```
+
+**API `.env`:**
+
+```bash
+AUTH_MODE=sso
+OIDC_ISSUER_URL=http://localhost:8080/realms/master
+OIDC_APPLICATION_ID=aeos-client-id
+IMPERSONATION_ENABLED=true
+IMPERSONATION_USERNAME_CLAIM=email
+IMPERSONATION_GROUPS_CLAIM=groups
+```
+
+**Verify claims and test:**
+
+```bash
+# Check JWT contains email and groups
+curl -s -X POST http://localhost:8080/realms/master/protocol/openid-connect/token \
+  -d "grant_type=password" -d "client_id=aeos-client-id" \
+  -d "username=admin" -d "password=change_me" \
+  | jq -r '.access_token' | cut -d. -f2 \
+  | python3 -c "import sys,base64,json; print(json.dumps(json.loads(base64.urlsafe_b64decode(sys.stdin.read().strip()+'==')),indent=2))" \
+  | jq '{email, groups, preferred_username}'
+
+# Apply test RBAC bindings
+kubectl apply -f samples/rbac-test-bindings.yaml
+
+# Test impersonation
+TOKEN=$(curl -s -X POST http://localhost:8080/realms/master/protocol/openid-connect/token \
+  -d "grant_type=password" -d "client_id=aeos-client-id" \
+  -d "username=viewer" -d "password=viewer" | jq -r '.access_token')
+
+# List should succeed (viewer has read access)
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/v1/agents?namespace=default
+
+# Delete should return 403 (viewer has no write access)
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/v1/agents/claude?namespace=default
+```
+
+## Troubleshooting
+
+### Common Issues
+
+#### Authentication Loops
+- Verify `AUTH_URL` matches external domain
+- Check OIDC provider redirect URI configuration
+- Ensure `BASE_URL` is set correctly for reverse proxy deployments
+
+#### Token Refresh Failures
+- Verify OIDC provider supports refresh tokens
+- Check `OIDC_CLIENT_SECRET` configuration
+- If the provider only issues refresh tokens for the `offline_access` scope (e.g. Dex), add it via `OIDC_SCOPES="openid email profile offline_access"`
+- Monitor browser console for refresh errors
+
+#### Federated Logout Issues
+
+Federated logout can fail when OIDC providers don't properly handle the logout process, causing sessions to remain active on the identity provider side.
+
+##### Symptoms
+- Users appear signed out from the dashboard but remain signed in to the OIDC provider
+- Subsequent signin attempts bypass the login screen due to existing provider session
+- Users cannot fully sign out until provider session expires
+
+##### Understanding OpenID Connect RP-Initiated Logout
+
+OpenID Connect RP-Initiated Logout is a specification that enables complete logout from both the application (AEOS Engineering Console) and the identity provider.
+
+**Standard vs Federated Logout:**
+
+| Client Side Logout Only | Federated Logout |
+|----------------|------------------|
+| 1. User clicks "Sign Out" | 1. User clicks "Sign Out" |
+| 2. Dashboard clears its session | 2. Dashboard redirects to provider's logout endpoint |
+| 3. User appears logged out | 3. Provider terminates its session |
+| 4. **Provider session remains active** | 4. Provider redirects back to dashboard |
+| 5. Next signin bypasses login screen | 5. **Complete logout from both systems** |
+
+##### Technical Requirements
+
+For federated logout to work properly, the identity provider must:
+
+1. **Expose End Session Endpoint**
+   ```json
+   {
+     "issuer": "https://provider.example.com",
+     "end_session_endpoint": "https://provider.example.com/oidc/logout"
+   }
+   ```
+
+2. **Support Required Parameters**
+   - `id_token_hint` : Helps identify which session to terminate
+   - `post_logout_redirect_uri` : Where to redirect after logout
+   - `client_id`: Application identifier
+
+3. **Example Logout URL**
+   ```
+   https://provider.example.com/oidc/logout?
+     id_token_hint=eyJhbGciOiJSUzI1NiIs...&
+     post_logout_redirect_uri=https://aeos-dashboard.com/signout&
+     client_id=aeos-dashboard-client
+   ```
+
+##### Common Causes
+- Provider doesn't support the `end_session_endpoint`
+- Provider doesn't handle `id_token_hint` parameter correctly
+- Provider ignores `post_logout_redirect_uri` parameter
+- Incomplete OpenID Connect logout implementation
+
+##### Solutions
+
+1. **Verify Provider Support**
+   Check that your OIDC provider fully supports [OpenID Connect RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
+
+2. **Test End Session Endpoint**
+   ```bash
+   curl -v "https://your-provider.com/end_session?id_token_hint=TOKEN&post_logout_redirect_uri=https://your-domain.com/signout"
+   ```
+
+3. **Provider Configuration**
+   Some providers require explicit configuration to enable logout functionality. Check provider-specific documentation for logout setup requirements.
+
+### Debug Logging
+
+Enable NextAuth debug logging:
+
+```bash
+AUTH_DEBUG=true
+```
+
+Monitor authentication flow in browser developer tools and server logs.
+
+## Example Configurations
+
+<Tabs items={['Hybrid (Production)', 'Azure AD', 'Keycloak', 'Auth0', 'API Key Only', 'Open (Dev)']}>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="https://your-domain.com"
+    AUTH_URL="https://your-domain.com/api/auth"
+    AUTH_SECRET="your-generated-secret-key"
+    AUTH_MODE="hybrid"
+    # OIDC configuration for dashboard users
+    OIDC_PROVIDER_ID="your-provider"
+    OIDC_PROVIDER_NAME="Your Provider"
+    OIDC_ISSUER_URL="https://your-oidc-provider.com"
+    OIDC_CLIENT_ID="your-client-id"
+    OIDC_CLIENT_SECRET="your-client-secret"
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="https://your-domain.com"
+    AUTH_URL="https://your-domain.com/api/auth"
+    AUTH_SECRET="your-generated-secret-key"
+    AUTH_MODE="hybrid"
+    OIDC_PROVIDER_ID="azure"
+    OIDC_PROVIDER_NAME="Microsoft Azure AD"
+    OIDC_ISSUER_URL="https://login.microsoftonline.com/your-tenant-id/v2.0"
+    OIDC_CLIENT_ID="your-application-id"
+    OIDC_CLIENT_SECRET="your-client-secret"
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="https://your-domain.com"
+    AUTH_URL="https://your-domain.com/api/auth"
+    AUTH_SECRET="your-generated-secret-key"
+    AUTH_MODE="hybrid"
+    OIDC_PROVIDER_ID="keycloak"
+    OIDC_PROVIDER_NAME="Keycloak"
+    OIDC_ISSUER_URL="https://your-keycloak.com/realms/your-realm"
+    OIDC_CLIENT_ID="aeos-dashboard"
+    OIDC_CLIENT_SECRET="your-client-secret"
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="https://your-domain.com"
+    AUTH_URL="https://your-domain.com/api/auth"
+    AUTH_SECRET="your-generated-secret-key"
+    AUTH_MODE="hybrid"
+    OIDC_PROVIDER_ID="auth0"
+    OIDC_PROVIDER_NAME="Auth0"
+    OIDC_ISSUER_URL="https://your-domain.auth0.com"
+    OIDC_CLIENT_ID="your-client-id"
+    OIDC_CLIENT_SECRET="your-client-secret"
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="http://localhost:3000"
+    AUTH_URL="http://localhost:3000/api/auth"
+    AUTH_MODE="basic"
+    # OIDC variables not required in basic mode
+    ```
+  </Tabs.Tab>
+  <Tabs.Tab>
+    ```bash
+    BASE_URL="http://localhost:3000"
+    AUTH_URL="http://localhost:3000/api/auth"
+    AUTH_MODE="open"
+    # OIDC variables not required in open mode
+    ```
+  </Tabs.Tab>
+</Tabs>

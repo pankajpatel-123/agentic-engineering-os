@@ -1,0 +1,9 @@
+apiVersion: v2
+name: aeos-api
+description: AEOS API service with Gateway API HTTPRoute integration
+type: application
+version: 0.3.0-rc
+appVersion: 0.3.0-rc
+annotations:
+  aeos.pankajpatel-123.github.io/service: aeos-api
+  aeos.pankajpatel-123.github.io/resources: service

@@ -1,0 +1,25 @@
+# Mock LLM configuration for A2A blocking task failed test
+terminationGracePeriodSeconds: 3
+aeos:
+  a2a:
+    enabled: true
+    pollInterval: "3s"
+
+config:
+  rules:
+  - path: "/v1/models"
+    method: "GET"
+    response:
+      status: 200
+      content: |
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "gpt-4.1-mini",
+              "object": "model",
+              "owned_by": "openai"
+            }
+          ]
+        }
+

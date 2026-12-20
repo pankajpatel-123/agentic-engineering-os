@@ -1,0 +1,74 @@
+{{- if .Values.restartController.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "aeos-broker.fullname" . }}-restart-controller-shutdown
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-delete
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  labels:
+    {{- include "aeos-broker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restart-shutdown-hook
+spec:
+  ttlSecondsAfterFinished: 60
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        {{- include "aeos-broker.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: restart-shutdown-hook
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: {{ include "aeos-broker.fullname" . }}-restart-hook
+      containers:
+      - name: restart-controller-shutdown
+        image: docker.io/alpine/k8s:1.28.3@sha256:80cc5c2761e25873a2f15899354cc0fd0b7b3485499be01ece6573834b0b5b15
+        imagePullPolicy: IfNotPresent
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          echo "aeos-broker is being deleted. Restarting aeos-controller to remove broker OTEL configuration..."
+
+          # Check if aeos-controller-devspace exists first (DevSpace deployment)
+          if kubectl get deployment aeos-controller-devspace -n {{ .Values.restartController.namespace }} >/dev/null 2>&1; then
+            echo "Found aeos-controller-devspace, restarting..."
+            kubectl rollout restart deployment/aeos-controller-devspace -n {{ .Values.restartController.namespace }}
+            kubectl rollout status deployment/aeos-controller-devspace -n {{ .Values.restartController.namespace }} --timeout=120s
+          # Otherwise check for regular aeos-controller deployment
+          elif kubectl get deployment aeos-controller -n {{ .Values.restartController.namespace }} >/dev/null 2>&1; then
+            echo "Found aeos-controller, restarting..."
+            kubectl rollout restart deployment/aeos-controller -n {{ .Values.restartController.namespace }}
+            kubectl rollout status deployment/aeos-controller -n {{ .Values.restartController.namespace }} --timeout=120s
+          else
+            echo "Warning: No aeos-controller deployment found in {{ .Values.restartController.namespace }} namespace"
+            exit 0
+          fi
+
+          echo "Successfully restarted aeos-controller"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop:
+            - ALL
+          seccompProfile:
+            type: RuntimeDefault
+{{- end }}

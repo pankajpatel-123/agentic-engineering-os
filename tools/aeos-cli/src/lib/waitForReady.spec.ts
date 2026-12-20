@@ -1,0 +1,142 @@
+import {describe, it, expect, vi, beforeEach} from 'vitest';
+import type {AeosService} from '../types/aeosService.js';
+
+vi.mock('execa', () => ({
+  execa: vi.fn(),
+}));
+
+const {execa} = await import('execa');
+const {waitForDeploymentReady, waitForServicesReady} =
+  await import('./waitForReady.js');
+const mockedExeca = execa as vi.MockedFunction<typeof execa>;
+
+describe('waitForDeploymentReady', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns true when deployment is ready', async () => {
+    mockedExeca.mockResolvedValueOnce({
+      stdout: 'deployment.apps/aeos-controller condition met',
+      stderr: '',
+      exitCode: 0,
+    } as any);
+
+    const result = await waitForDeploymentReady(
+      'aeos-controller',
+      'aeos-system',
+      30
+    );
+
+    expect(result).toBe(true);
+    expect(mockedExeca).toHaveBeenCalledWith(
+      'kubectl',
+      [
+        'wait',
+        '--for=condition=available',
+        'deployment/aeos-controller',
+        '-n',
+        'aeos-system',
+        '--timeout=30s',
+      ],
+      {timeout: 30000}
+    );
+  });
+
+  it('returns false on error', async () => {
+    mockedExeca.mockRejectedValueOnce(new Error('kubectl error'));
+
+    const result = await waitForDeploymentReady('aeos-api', 'default', 10);
+
+    expect(result).toBe(false);
+  });
+});
+
+describe('waitForServicesReady', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const service1: AeosService = {
+    name: 'aeos-controller',
+    helmReleaseName: 'aeos-controller',
+    description: 'Core controller',
+    enabled: true,
+    category: 'core',
+    namespace: 'aeos-system',
+    k8sDeploymentName: 'aeos-controller',
+  };
+
+  const service2: AeosService = {
+    name: 'aeos-api',
+    helmReleaseName: 'aeos-api',
+    description: 'API service',
+    enabled: true,
+    category: 'service',
+    namespace: 'default',
+    k8sDeploymentName: 'aeos-api',
+  };
+
+  it('returns true when all services are ready', async () => {
+    mockedExeca.mockResolvedValue({
+      stdout: 'condition met',
+      stderr: '',
+      exitCode: 0,
+    } as any);
+
+    const result = await waitForServicesReady([service1, service2], 30);
+
+    expect(result).toBe(true);
+    expect(mockedExeca).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns false when any service fails', async () => {
+    mockedExeca
+      .mockResolvedValueOnce({stdout: 'ok', stderr: '', exitCode: 0} as any)
+      .mockRejectedValueOnce(new Error('timeout'));
+
+    const result = await waitForServicesReady([service1, service2], 30);
+
+    expect(result).toBe(false);
+  });
+
+  it('calls progress callback', async () => {
+    mockedExeca.mockResolvedValue({
+      stdout: 'ok',
+      stderr: '',
+      exitCode: 0,
+    } as any);
+
+    const onProgress = vi.fn();
+    await waitForServicesReady([service1], 30, onProgress);
+
+    expect(onProgress).toHaveBeenCalledWith({
+      serviceName: 'aeos-controller',
+      ready: true,
+    });
+  });
+
+  it('skips services without deployment info', async () => {
+    const incompleteService: AeosService = {
+      name: 'incomplete',
+      helmReleaseName: 'incomplete',
+      description: 'No deployment info',
+      enabled: true,
+      category: 'service',
+    };
+
+    mockedExeca.mockResolvedValue({
+      stdout: 'ok',
+      stderr: '',
+      exitCode: 0,
+    } as any);
+
+    const result = await waitForServicesReady(
+      [service1, incompleteService],
+      30
+    );
+
+    expect(result).toBe(true);
+    expect(mockedExeca).toHaveBeenCalledTimes(1);
+  });
+});

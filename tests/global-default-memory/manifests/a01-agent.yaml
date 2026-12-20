@@ -1,0 +1,6 @@
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Agent
+metadata:
+  name: placeholder-agent
+spec:
+  prompt: "placeholder agent for default memory webhook validation"

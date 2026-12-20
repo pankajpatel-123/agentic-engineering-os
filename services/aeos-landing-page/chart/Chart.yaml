@@ -1,0 +1,13 @@
+apiVersion: v2
+name: aeos-landing-page
+description: Landing page for AEOS multi-demo environment
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+annotations:
+  category: Landing
+  licenses: Apache-2.0
+  aeos.pankajpatel-123.github.io/service: aeos-landing-page
+  aeos.pankajpatel-123.github.io/resources: service
+  description: Landing page for AEOS multi-demo environment
+  usage: Provides access to multiple demo environments

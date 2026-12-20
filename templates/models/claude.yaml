@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Values.modelName }}-api-key
+  labels:
+    aeos.pankajpatel-123.github.io/resource-type: secret
+    aeos.pankajpatel-123.github.io/scope: shared
+type: Opaque
+stringData:
+  # Make sure to use
+  # export CLAUDE_API_KEY="key"
+  # envsubst < models/{{ .Values.modelName }}.yaml | kubectl apply -f -
+  apiKey: ${CLAUDE_API_KEY}
+---
+apiVersion: aeos.pankajpatel-123.github.io/v1alpha1
+kind: Model
+metadata:
+  name: {{ .Values.modelName }}
+spec:
+  provider: openai
+  model:
+    value: claude-opus-4-20250514
+  config:
+    openai:
+      baseUrl:
+        value: ${CLAUDE_BASE_URL}
+      apiKey:
+        valueFrom:
+          secretKeyRef:
+            name: {{ .Values.modelName }}-api-key
+            key: apiKey
